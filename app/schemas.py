@@ -1,0 +1,100 @@
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.models import MessageRole, PaymentStatus, TicketPriority, TicketStatus
+
+
+class CustomerCreate(BaseModel):
+    customer_number: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9-]+$")
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(
+        min_length=3,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+
+
+class CustomerRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    customer_number: str
+    name: str
+    email: str
+    created_at: datetime
+
+
+class PaymentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    customer_id: int
+    amount_cents: int
+    currency: str
+    status: PaymentStatus
+    paid_at: datetime | None
+    created_at: datetime
+
+
+class TicketCreate(BaseModel):
+    customer_id: int = Field(gt=0)
+    subject: str = Field(min_length=3, max_length=160)
+    description: str = Field(min_length=1, max_length=5000)
+    priority: TicketPriority = TicketPriority.NORMAL
+
+
+class TicketUpdate(BaseModel):
+    status: TicketStatus | None = None
+    priority: TicketPriority | None = None
+    resolution_notes: str | None = Field(default=None, max_length=5000)
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> "TicketUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided")
+        for field in ("status", "priority"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
+
+
+class TicketRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    customer_id: int
+    subject: str
+    description: str
+    status: TicketStatus
+    priority: TicketPriority
+    resolution_notes: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationCreate(BaseModel):
+    customer_id: int = Field(gt=0)
+
+
+class ConversationMessageCreate(BaseModel):
+    role: MessageRole
+    content: str = Field(min_length=1, max_length=10000)
+
+
+class ConversationMessageRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    role: MessageRole
+    content: str
+    created_at: datetime
+
+
+class ConversationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    customer_id: int
+    created_at: datetime
+    messages: list[ConversationMessageRead]

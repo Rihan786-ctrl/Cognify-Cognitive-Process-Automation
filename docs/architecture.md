@@ -75,3 +75,27 @@ as if it came from IBM.
 4. Add the Streamlit interface.
 5. Add local knowledge retrieval, then evaluate whether embeddings are useful.
 6. Integrate and test IBM services when access and credentials are available.
+
+## Backend API
+
+The FastAPI application exposes interactive OpenAPI documentation at `/docs`.
+Versioned routes are under `/api/v1`:
+
+- `POST /customers`, `GET /customers/{customer_id}`, and
+  `GET /customers/by-number/{customer_number}`
+- `GET /customers/{customer_id}/payments`,
+  `GET /customers/{customer_id}/payments/latest`, and
+  `GET /payments/{payment_id}` (read-only sample payment records)
+- `POST /tickets`, `GET /tickets/{ticket_id}`, `PATCH /tickets/{ticket_id}`,
+  and `GET /customers/{customer_id}/tickets`
+- `POST /conversations`, `GET /conversations/{conversation_id}`,
+  `POST /conversations/{conversation_id}/messages`, and
+  `DELETE /conversations/{conversation_id}`
+
+The local database defaults to `data/cognify.db`. Set
+`COGNIFY_DATABASE_URL` to use another SQLAlchemy database URL. Sample records
+can be created with `python -m app.seed`; the command is safe to rerun.
+
+Run the API from the project root with `uvicorn app.main:app --reload`. Install
+test dependencies with `pip install -r requirements-dev.txt`, then run
+`python -m pytest`.
