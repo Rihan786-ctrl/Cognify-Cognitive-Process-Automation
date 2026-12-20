@@ -1,0 +1,77 @@
+# Cognify Architecture
+
+## Local-first architecture
+
+```text
+Customer
+  |
+  v
+Streamlit interface
+  |
+  v
+FastAPI application
+  |-- Conversation and support workflow
+  |-- Customer and payment service interfaces
+  |-- Knowledge retrieval service
+  |-- Ticket and audit services
+  |
+  +--> SQLite
+  |
+  +--> Local sample-data adapters (initial implementation)
+  |
+  +--> Optional IBM watsonx Assistant / Orchestrate adapters
+       (only after account, service access, and credentials are configured)
+```
+
+## Component responsibilities
+
+- **Streamlit:** collects customer messages and displays guidance, ticket
+  status, and conversation history. It calls the backend rather than accessing
+  the database directly.
+- **FastAPI:** validates requests, exposes REST endpoints, and coordinates the
+  support workflow.
+- **Workflow and services:** classify the request, retrieve knowledge, check
+  customer/payment data, and decide whether to answer or escalate.
+- **Adapters:** isolate local sample data and future external services behind
+  stable interfaces. A local adapter is not represented as a live enterprise
+  integration.
+- **SQLite:** persists customers, sample payment records, conversations,
+  tickets, and workflow audit events for local development.
+- **Knowledge base:** starts with local troubleshooting documents. Retrieval
+  can be improved in a later phase; no embedding service is required for the
+  first backend milestone.
+- **IBM integration:** is an optional later integration. Secrets belong in
+  environment configuration and must not be committed. When IBM services are
+  enabled, the application should report their actual availability and errors.
+
+## Request flow
+
+1. The interface sends a message and conversation identifier to the backend.
+2. The backend validates the request and stores the customer turn.
+3. The workflow identifies request categories and searches local guidance.
+4. It uses customer and payment adapters when the request needs account
+   context.
+5. It returns a grounded response when the issue is sufficiently addressed;
+   otherwise, it creates a ticket and marks the conversation for human review.
+6. The backend persists the assistant response, ticket, and workflow events.
+7. The interface displays the result and any ticket reference.
+
+## Integration boundary
+
+IBM products are not available in the current development environment because
+the project owner does not yet have an IBM Cloud account. Initial development
+therefore uses transparent local adapters and deterministic workflow behavior.
+Once IBM access exists, each IBM integration will be added behind its adapter
+interface and verified against the actual configured service. The app must not
+silently fall back from a failed live IBM request and present a local response
+as if it came from IBM.
+
+## Initial implementation sequence
+
+1. Define API schemas, database models, and local sample data.
+2. Implement customer lookup, payment lookup, ticket creation, and conversation
+   persistence in FastAPI.
+3. Implement and test the escalation workflow.
+4. Add the Streamlit interface.
+5. Add local knowledge retrieval, then evaluate whether embeddings are useful.
+6. Integrate and test IBM services when access and credentials are available.
