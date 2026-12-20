@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -60,6 +61,25 @@ class PaymentRead(BaseModel):
     status: PaymentStatus
     paid_at: datetime | None
     created_at: datetime
+    source: Literal["local_sample_data"] = "local_sample_data"
+
+
+class PaymentCreate(BaseModel):
+    customer_id: int = Field(gt=0)
+    amount_cents: int = Field(gt=0)
+    currency: str = Field(default="USD", min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
+    status: PaymentStatus = PaymentStatus.PENDING
+
+
+class PaymentVerificationRead(BaseModel):
+    customer_id: int
+    payment_id: int
+    payment_status: PaymentStatus
+    payment_confirmed: bool
+    amount_cents: int
+    currency: str
+    paid_at: datetime | None
+    source: Literal["local_sample_data"] = "local_sample_data"
 
 
 class TicketCreate(BaseModel):
@@ -82,6 +102,10 @@ class TicketUpdate(BaseModel):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")
         return self
+
+
+class TicketStatusUpdate(BaseModel):
+    status: TicketStatus
 
 
 class TicketRead(BaseModel):

@@ -86,9 +86,12 @@ Versioned routes are under `/api/v1`:
   and `DELETE /customers/{customer_id}`
 - `GET /customers/{customer_id}/payments`,
   `GET /customers/{customer_id}/payments/latest`, and
+  `GET /customers/{customer_id}/payment-verification`,
+  `POST /payments` (simulated local payment only), and
   `GET /payments/{payment_id}` (read-only sample payment records)
-- `POST /tickets`, `GET /tickets/{ticket_id}`, `PATCH /tickets/{ticket_id}`,
-  and `GET /customers/{customer_id}/tickets`
+- `POST /tickets`, `GET /tickets`, `GET /tickets/{ticket_id}`,
+  `PATCH /tickets/{ticket_id}`, `PATCH /tickets/{ticket_id}/status`, and
+  `GET /customers/{customer_id}/tickets`
 - `POST /conversations`, `GET /conversations/{conversation_id}`,
   `POST /conversations/{conversation_id}/messages`, and
   `DELETE /conversations/{conversation_id}`
@@ -103,6 +106,12 @@ can be created with `python -m app.seed`; the command is safe to rerun.
 Customer deletion is rejected with `409 Conflict` when payment, ticket, or
 conversation records reference that customer, preventing accidental orphaning
 or removal of conversation history.
+Payment verification uses the newest local sample payment and reports
+`payment_confirmed: true` only for a `paid` record. Its response labels the
+source as `local_sample_data`; it does not contact a payment provider.
+`POST /payments` adds a simulated record only; it never charges a payment
+method. Payment and ticket database operations are kept in service modules so
+future workflows can reuse them without calling HTTP routes.
 
 Run the API from the project root with `uvicorn app.main:app --reload`. Install
 test dependencies with `pip install -r requirements-dev.txt`, then run

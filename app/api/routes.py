@@ -10,6 +10,7 @@ from app.models import (
     Customer,
     MessageRole,
     Payment,
+    PaymentStatus,
     Ticket,
 )
 from app.schemas import (
@@ -21,12 +22,16 @@ from app.schemas import (
     CustomerCreate,
     CustomerRead,
     CustomerUpdate,
+    PaymentCreate,
     PaymentRead,
+    PaymentVerificationRead,
     TicketCreate,
     TicketRead,
+    TicketStatusUpdate,
     TicketUpdate,
 )
 from app.services.assistant import LocalAssistant
+from app.services import payment_service, ticket_service
 
 
 router = APIRouter()
@@ -192,12 +197,29 @@ def get_customer_by_number(customer_number: str, db: Session = Depends(get_db)) 
 def list_customer_payments(customer_id: int, db: Session = Depends(get_db)) -> list[Payment]:
     if db.get(Customer, customer_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    statement = (
-        select(Payment)
-        .where(Payment.customer_id == customer_id)
-        .order_by(Payment.created_at.desc(), Payment.id.desc())
+    return payment_service.list_customer_payments(db, customer_id)
+
+
+@router.post(
+    "/payments",
+    response_model=PaymentRead,
+    status_code=status.HTTP_201_CREATED,
+    tags=["payments"],
+    description=(
+        "Creates a simulated local payment record only. This endpoint does not "
+        "charge a payment method or contact a payment provider."
+    ),
+)
+def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)) -> Payment:
+    if not payment_service.customer_exists(db, payload.customer_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    return payment_service.create_payment(
+        db,
+        customer_id=payload.customer_id,
+        amount_cents=payload.amount_cents,
+        currency=payload.currency,
+        status=payload.status,
     )
-    return list(db.scalars(statement).all())
 
 
 @router.get(
@@ -208,40 +230,75 @@ def list_customer_payments(customer_id: int, db: Session = Depends(get_db)) -> l
 def get_latest_customer_payment(customer_id: int, db: Session = Depends(get_db)) -> Payment:
     if db.get(Customer, customer_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    statement = (
-        select(Payment)
-        .where(Payment.customer_id == customer_id)
-        .order_by(Payment.created_at.desc(), Payment.id.desc())
-        .limit(1)
-    )
-    payment = db.scalar(statement)
+    payment = payment_service.get_latest_customer_payment(db, customer_id)
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No payment found")
     return payment
 
 
+@router.get(
+    "/customers/{customer_id}/payment-verification",
+    response_model=PaymentVerificationRead,
+    tags=["payments"],
+)
+def verify_customer_payment(
+    customer_id: int,
+    db: Session = Depends(get_db),
+) -> PaymentVerificationRead:
+    if db.get(Customer, customer_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    payment = payment_service.get_latest_customer_payment(db, customer_id)
+    if payment is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No payment found")
+    return PaymentVerificationRead(
+        customer_id=customer_id,
+        payment_id=payment.id,
+        payment_status=payment.status,
+        payment_confirmed=payment.status == PaymentStatus.PAID,
+        amount_cents=payment.amount_cents,
+        currency=payment.currency,
+        paid_at=payment.paid_at,
+    )
+
+
 @router.get("/payments/{payment_id}", response_model=PaymentRead, tags=["payments"])
 def get_payment(payment_id: int, db: Session = Depends(get_db)) -> Payment:
-    payment = db.get(Payment, payment_id)
+    payment = payment_service.get_payment_by_id(db, payment_id)
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
     return payment
 
 
-@router.post("/tickets", response_model=TicketRead, status_code=status.HTTP_201_CREATED, tags=["tickets"])
+@router.post(
+    "/tickets",
+    response_model=TicketRead,
+    status_code=status.HTTP_201_CREATED,
+    tags=["tickets"],
+)
 def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> Ticket:
-    if db.get(Customer, payload.customer_id) is None:
+    if not ticket_service.customer_exists(db, payload.customer_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    ticket = Ticket(**payload.model_dump())
-    db.add(ticket)
-    db.commit()
-    db.refresh(ticket)
-    return ticket
+    return ticket_service.create_ticket(
+        db,
+        customer_id=payload.customer_id,
+        subject=payload.subject,
+        description=payload.description,
+        priority=payload.priority,
+    )
+
+
+@router.get("/tickets", response_model=list[TicketRead], tags=["tickets"])
+def list_tickets(
+    db: Session = Depends(get_db),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=100),
+) -> list[Ticket]:
+    return ticket_service.list_tickets(db, offset=offset, limit=limit)
 
 
 @router.get("/tickets/{ticket_id}", response_model=TicketRead, tags=["tickets"])
 def get_ticket(ticket_id: str, db: Session = Depends(get_db)) -> Ticket:
-    ticket = db.get(Ticket, ticket_id)
+    ticket = ticket_service.get_ticket_by_id(db, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     return ticket
@@ -253,26 +310,37 @@ def get_ticket(ticket_id: str, db: Session = Depends(get_db)) -> Ticket:
     tags=["tickets"],
 )
 def list_customer_tickets(customer_id: int, db: Session = Depends(get_db)) -> list[Ticket]:
-    if db.get(Customer, customer_id) is None:
+    if not ticket_service.customer_exists(db, customer_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    statement = (
-        select(Ticket)
-        .where(Ticket.customer_id == customer_id)
-        .order_by(Ticket.created_at.desc(), Ticket.id.desc())
-    )
-    return list(db.scalars(statement).all())
+    return ticket_service.list_customer_tickets(db, customer_id)
 
 
 @router.patch("/tickets/{ticket_id}", response_model=TicketRead, tags=["tickets"])
 def update_ticket(ticket_id: str, payload: TicketUpdate, db: Session = Depends(get_db)) -> Ticket:
-    ticket = db.get(Ticket, ticket_id)
+    ticket = ticket_service.get_ticket_by_id(db, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(ticket, field, value)
-    db.commit()
-    db.refresh(ticket)
-    return ticket
+    return ticket_service.update_ticket(
+        db,
+        ticket,
+        payload.model_dump(exclude_unset=True),
+    )
+
+
+@router.patch(
+    "/tickets/{ticket_id}/status",
+    response_model=TicketRead,
+    tags=["tickets"],
+)
+def update_ticket_status(
+    ticket_id: str,
+    payload: TicketStatusUpdate,
+    db: Session = Depends(get_db),
+) -> Ticket:
+    ticket = ticket_service.get_ticket_by_id(db, ticket_id)
+    if ticket is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    return ticket_service.update_ticket_status(db, ticket, payload.status)
 
 
 @router.post(
