@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models import MessageRole, PaymentStatus, TicketPriority, TicketStatus
+from app.services.intents import SupportIntent
 
 
 class CustomerCreate(BaseModel):
@@ -13,6 +14,30 @@ class CustomerCreate(BaseModel):
         max_length=254,
         pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
     )
+
+
+class CustomerUpdate(BaseModel):
+    customer_number: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=32,
+        pattern=r"^[A-Za-z0-9-]+$",
+    )
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    email: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> "CustomerUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided")
+        if any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("Customer fields cannot be null")
+        return self
 
 
 class CustomerRead(BaseModel):
@@ -98,3 +123,30 @@ class ConversationRead(BaseModel):
     customer_id: int
     created_at: datetime
     messages: list[ConversationMessageRead]
+
+
+class AssistantChatRequest(BaseModel):
+    customer_id: int | None = Field(default=None, gt=0)
+    conversation_id: str | None = Field(default=None, min_length=36, max_length=36)
+    message: str = Field(min_length=1, max_length=10000)
+
+    @model_validator(mode="after")
+    def require_customer_or_conversation(self) -> "AssistantChatRequest":
+        if self.customer_id is None and self.conversation_id is None:
+            raise ValueError("Provide a customer_id or conversation_id")
+        return self
+
+
+class KnowledgeSourceRead(BaseModel):
+    id: str
+    title: str
+
+
+class AssistantChatResponse(BaseModel):
+    conversation_id: str
+    reply: str
+    primary_intent: SupportIntent
+    intents: list[SupportIntent]
+    sources: list[KnowledgeSourceRead]
+    used_context: bool
+    mode: str = "local_faq"

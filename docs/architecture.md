@@ -38,8 +38,8 @@ FastAPI application
 - **SQLite:** persists customers, sample payment records, conversations,
   tickets, and workflow audit events for local development.
 - **Knowledge base:** starts with local troubleshooting documents. Retrieval
-  can be improved in a later phase; no embedding service is required for the
-  first backend milestone.
+  currently uses transparent local keyword matching; it is not an embedding
+  model or a live IBM knowledge search.
 - **IBM integration:** is an optional later integration. Secrets belong in
   environment configuration and must not be committed. When IBM services are
   enabled, the application should report their actual availability and errors.
@@ -81,8 +81,9 @@ as if it came from IBM.
 The FastAPI application exposes interactive OpenAPI documentation at `/docs`.
 Versioned routes are under `/api/v1`:
 
-- `POST /customers`, `GET /customers/{customer_id}`, and
-  `GET /customers/by-number/{customer_number}`
+- `POST /customers`, `GET /customers`, `GET /customers/{customer_id}`,
+  `GET /customers/by-number/{customer_number}`, `PATCH /customers/{customer_id}`,
+  and `DELETE /customers/{customer_id}`
 - `GET /customers/{customer_id}/payments`,
   `GET /customers/{customer_id}/payments/latest`, and
   `GET /payments/{payment_id}` (read-only sample payment records)
@@ -91,10 +92,17 @@ Versioned routes are under `/api/v1`:
 - `POST /conversations`, `GET /conversations/{conversation_id}`,
   `POST /conversations/{conversation_id}/messages`, and
   `DELETE /conversations/{conversation_id}`
+- `POST /assistant/chat` classifies intents, retrieves local FAQ entries, and
+  stores both turns in the associated conversation. The response identifies
+  `mode: local_faq`; it does not check live account/payment/network data or
+  create tickets.
 
 The local database defaults to `data/cognify.db`. Set
 `COGNIFY_DATABASE_URL` to use another SQLAlchemy database URL. Sample records
 can be created with `python -m app.seed`; the command is safe to rerun.
+Customer deletion is rejected with `409 Conflict` when payment, ticket, or
+conversation records reference that customer, preventing accidental orphaning
+or removal of conversation history.
 
 Run the API from the project root with `uvicorn app.main:app --reload`. Install
 test dependencies with `pip install -r requirements-dev.txt`, then run

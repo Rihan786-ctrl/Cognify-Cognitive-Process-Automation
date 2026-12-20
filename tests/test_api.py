@@ -33,6 +33,7 @@ def test_customer_creation_lookup_and_duplicate_conflict(client: TestClient) -> 
 
     by_id = client.get(f"/api/v1/customers/{customer['id']}")
     by_number = client.get("/api/v1/customers/by-number/ISP-1001")
+    listing = client.get("/api/v1/customers")
     duplicate = client.post(
         "/api/v1/customers",
         json={
@@ -44,7 +45,67 @@ def test_customer_creation_lookup_and_duplicate_conflict(client: TestClient) -> 
 
     assert by_id.status_code == 200
     assert by_number.json()["id"] == customer["id"]
+    assert listing.json()[0]["id"] == customer["id"]
     assert duplicate.status_code == 409
+
+
+def test_customer_update_validation_and_duplicate_conflict(client: TestClient) -> None:
+    customer = create_customer(client)
+    second_customer = client.post(
+        "/api/v1/customers",
+        json={
+            "customer_number": "ISP-1002",
+            "name": "Taylor Lee",
+            "email": "taylor.lee@example.test",
+        },
+    ).json()
+
+    updated = client.patch(
+        f"/api/v1/customers/{customer['id']}",
+        json={"name": "Alexandra Morgan"},
+    )
+    duplicate_email = client.patch(
+        f"/api/v1/customers/{customer['id']}",
+        json={"email": second_customer["email"]},
+    )
+    empty_update = client.patch(f"/api/v1/customers/{customer['id']}", json={})
+    null_update = client.patch(f"/api/v1/customers/{customer['id']}", json={"name": None})
+
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Alexandra Morgan"
+    assert updated.json()["email"] == customer["email"]
+    assert duplicate_email.status_code == 409
+    assert empty_update.status_code == 422
+    assert null_update.status_code == 422
+
+
+def test_customer_delete_without_related_records(client: TestClient) -> None:
+    customer = create_customer(client)
+
+    deleted = client.delete(f"/api/v1/customers/{customer['id']}")
+    missing = client.get(f"/api/v1/customers/{customer['id']}")
+
+    assert deleted.status_code == 204
+    assert missing.status_code == 404
+
+
+def test_customer_delete_is_blocked_when_history_exists(client: TestClient) -> None:
+    customer = create_customer(client)
+    client.post("/api/v1/conversations", json={"customer_id": customer["id"]})
+
+    deleted = client.delete(f"/api/v1/customers/{customer['id']}")
+
+    assert deleted.status_code == 409
+    assert client.get(f"/api/v1/customers/{customer['id']}").status_code == 200
+
+
+def test_customer_crud_routes_are_documented_for_swagger(client: TestClient) -> None:
+    docs = client.get("/docs")
+    openapi = client.get("/openapi.json").json()
+
+    assert docs.status_code == 200
+    assert {"get", "post"} <= set(openapi["paths"]["/api/v1/customers"])
+    assert {"get", "patch", "delete"} <= set(openapi["paths"]["/api/v1/customers/{customer_id}"])
 
 
 def test_payment_lookup_and_missing_payment(client: TestClient) -> None:

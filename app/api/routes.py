@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -8,28 +8,94 @@ from app.models import (
     Conversation,
     ConversationMessage,
     Customer,
+    MessageRole,
     Payment,
     Ticket,
 )
 from app.schemas import (
+    AssistantChatRequest,
+    AssistantChatResponse,
     ConversationCreate,
     ConversationMessageCreate,
     ConversationRead,
     CustomerCreate,
     CustomerRead,
+    CustomerUpdate,
     PaymentRead,
     TicketCreate,
     TicketRead,
     TicketUpdate,
 )
+from app.services.assistant import LocalAssistant
 
 
 router = APIRouter()
+assistant = LocalAssistant()
 
 
 @router.get("/health", tags=["health"])
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.post("/assistant/chat", response_model=AssistantChatResponse, tags=["assistant"])
+def chat_with_assistant(
+    payload: AssistantChatRequest,
+    db: Session = Depends(get_db),
+) -> AssistantChatResponse:
+    conversation: Conversation | None = None
+    customer_id = payload.customer_id
+    if payload.conversation_id is not None:
+        conversation = db.get(Conversation, payload.conversation_id)
+        if conversation is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+        if customer_id is not None and conversation.customer_id != customer_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conversation does not belong to this customer",
+            )
+        customer_id = conversation.customer_id
+
+    if customer_id is None or db.get(Customer, customer_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+
+    if conversation is None:
+        conversation = Conversation(customer_id=customer_id)
+        db.add(conversation)
+        db.flush()
+
+    history_statement = (
+        select(ConversationMessage)
+        .where(ConversationMessage.conversation_id == conversation.id)
+        .order_by(ConversationMessage.id.desc())
+        .limit(8)
+    )
+    history = list(db.scalars(history_statement).all())
+    previous_customer_messages = [
+        message.content
+        for message in reversed(history)
+        if message.role.value == "customer"
+    ]
+    result = assistant.respond(payload.message, previous_customer_messages)
+    conversation.messages.extend(
+        [
+            ConversationMessage(role=MessageRole.CUSTOMER, content=payload.message),
+            ConversationMessage(role=MessageRole.ASSISTANT, content=result.reply),
+        ]
+    )
+    db.commit()
+    db.refresh(conversation)
+    return AssistantChatResponse(
+        conversation_id=conversation.id,
+        reply=result.reply,
+        primary_intent=result.primary_intent,
+        intents=result.intents,
+        sources=[
+            {"id": article.id, "title": article.title}
+            for article in result.sources
+        ],
+        used_context=result.used_context,
+    )
 
 
 @router.post("/customers", response_model=CustomerRead, status_code=status.HTTP_201_CREATED, tags=["customers"])
@@ -48,12 +114,66 @@ def create_customer(payload: CustomerCreate, db: Session = Depends(get_db)) -> C
     return customer
 
 
+@router.get("/customers", response_model=list[CustomerRead], tags=["customers"])
+def list_customers(
+    db: Session = Depends(get_db),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=100),
+) -> list[Customer]:
+    statement = select(Customer).order_by(Customer.id).offset(offset).limit(limit)
+    return list(db.scalars(statement).all())
+
+
 @router.get("/customers/{customer_id}", response_model=CustomerRead, tags=["customers"])
 def get_customer(customer_id: int, db: Session = Depends(get_db)) -> Customer:
     customer = db.get(Customer, customer_id)
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
     return customer
+
+
+@router.patch("/customers/{customer_id}", response_model=CustomerRead, tags=["customers"])
+def update_customer(
+    customer_id: int,
+    payload: CustomerUpdate,
+    db: Session = Depends(get_db),
+) -> Customer:
+    customer = db.get(Customer, customer_id)
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(customer, field, value)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A customer with this number or email already exists",
+        ) from error
+    db.refresh(customer)
+    return customer
+
+
+@router.delete("/customers/{customer_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["customers"])
+def delete_customer(customer_id: int, db: Session = Depends(get_db)) -> Response:
+    customer = db.get(Customer, customer_id)
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+
+    has_related_records = any(
+        db.scalar(select(model.id).where(model.customer_id == customer_id).limit(1)) is not None
+        for model in (Payment, Ticket, Conversation)
+    )
+    if has_related_records:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Customer has related records and cannot be deleted",
+        )
+
+    db.delete(customer)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/customers/by-number/{customer_number}", response_model=CustomerRead, tags=["customers"])

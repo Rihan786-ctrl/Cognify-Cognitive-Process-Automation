@@ -1,0 +1,73 @@
+[
+  {
+    "id": "connectivity-basics",
+    "title": "Troubleshooting a disconnected internet connection",
+    "intent": "connectivity",
+    "keywords": [
+      "no internet",
+      "internet disconnected",
+      "connection down",
+      "wifi",
+      "router",
+      "modem",
+      "outage"
+    ],
+    "answer": "Check that the modem and router have power and that their cables are firmly connected. Restart the modem once by unplugging it for 30 seconds, then wait a few minutes for it to reconnect. Avoid a factory reset because it can erase provider settings. This FAQ cannot confirm whether there is a live outage."
+  },
+  {
+    "id": "connectivity-persistent",
+    "title": "When connectivity problems continue",
+    "intent": "connectivity",
+    "keywords": [
+      "still disconnected",
+      "internet still down",
+      "connection not restored",
+      "prolonged outage",
+      "two days",
+      "keeps disconnecting"
+    ],
+    "answer": "If the connection remains unavailable after checking the cables and restarting the modem, record the modem's indicator lights and when the issue began. A support agent may need to investigate the line. This prototype does not check network status or open a support ticket."
+  },
+  {
+    "id": "payment-confirmation",
+    "title": "Confirming a recent bill payment",
+    "intent": "payment",
+    "keywords": [
+      "already paid",
+      "paid bill",
+      "payment status",
+      "payment confirmation",
+      "receipt",
+      "transaction"
+    ],
+    "answer": "Keep the payment confirmation or transaction reference and check your provider account for the posted payment. Posting times vary by payment method. This prototype does not access payment records, so it cannot verify whether a real bill was paid."
+  },
+  {
+    "id": "payment-dispute",
+    "title": "Unexpected charges or payment disputes",
+    "intent": "payment",
+    "keywords": [
+      "unexpected charge",
+      "charged twice",
+      "duplicate payment",
+      "refund",
+      "wrong amount",
+      "billing issue"
+    ],
+    "answer": "Compare the charge with your latest bill and payment receipt. Keep the dates and reference numbers available when contacting billing support. This prototype cannot view, change, or refund payments."
+  },
+  {
+    "id": "account-access",
+    "title": "Recovering access to an account",
+    "intent": "account",
+    "keywords": [
+      "forgot password",
+      "cannot log in",
+      "can't sign in",
+      "account access",
+      "reset password",
+      "username"
+    ],
+    "answer": "Use the provider's official password-reset page and verify that you are on the correct provider website before entering account details. Do not share passwords or one-time codes in this chat. This prototype cannot access or reset an account."
+  }
+]
