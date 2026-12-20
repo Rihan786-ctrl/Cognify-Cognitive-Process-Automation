@@ -132,6 +132,46 @@ def test_general_complaint_creates_medium_priority_ticket(client: TestClient) ->
     )
 
 
+def test_repeated_open_complaint_reuses_ticket_until_it_is_resolved(
+    client: TestClient,
+) -> None:
+    customer = create_customer(client)
+    message = "My router is making unusual noises."
+    first = client.post(
+        "/api/v1/support/process",
+        json={"customer_id": customer["id"], "message": message},
+    )
+    duplicate = client.post(
+        "/api/v1/support/process",
+        json={
+            "customer_id": customer["id"],
+            "message": " MY ROUTER IS MAKING UNUSUAL NOISES. ",
+        },
+    )
+
+    assert first.status_code == 200
+    assert duplicate.status_code == 200
+    assert first.json()["action_taken"] == "ticket_created"
+    assert duplicate.json()["action_taken"] == "existing_ticket_reused"
+    assert duplicate.json()["ticket_id"] == first.json()["ticket_id"]
+    assert len(client.get(f"/api/v1/customers/{customer['id']}/tickets").json()) == 1
+
+    resolved = client.patch(
+        f"/api/v1/tickets/{first.json()['ticket_id']}/status",
+        json={"status": "resolved"},
+    )
+    next_request = client.post(
+        "/api/v1/support/process",
+        json={"customer_id": customer["id"], "message": message},
+    )
+
+    assert resolved.status_code == 200
+    assert next_request.status_code == 200
+    assert next_request.json()["action_taken"] == "ticket_created"
+    assert next_request.json()["ticket_id"] != first.json()["ticket_id"]
+    assert len(client.get(f"/api/v1/customers/{customer['id']}/tickets").json()) == 2
+
+
 def test_unknown_customer_returns_404_and_invalid_message_returns_422(
     client: TestClient,
 ) -> None:

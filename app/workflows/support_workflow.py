@@ -5,8 +5,8 @@ from sqlalchemy.orm import Session
 
 from app.models import Customer, PaymentStatus, Ticket, TicketPriority
 from app.schemas import SupportRequest, SupportResponse
-from app.services import payment_service, ticket_service
-from app.services.knowledge_service import search_knowledge_base
+from app.services import audit_service, payment_service, ticket_service
+from app.services.knowledge_service import KnowledgeSearchResult, search_knowledge_base
 
 
 logger = logging.getLogger(__name__)
@@ -46,12 +46,18 @@ def _ticket_subject(intent: str) -> str:
     return subjects[intent]
 
 
-def process_support_request(db: Session, request: SupportRequest) -> SupportResponse:
+def process_support_request(
+    db: Session,
+    request: SupportRequest,
+    *,
+    knowledge_results: list[KnowledgeSearchResult] | None = None,
+) -> SupportResponse:
     if db.get(Customer, request.customer_id) is None:
         raise CustomerNotFoundError(f"Customer {request.customer_id} not found")
 
     intent = classify_issue(request.message)
-    knowledge_results = search_knowledge_base(request.message, top_k=2)
+    if knowledge_results is None:
+        knowledge_results = search_knowledge_base(request.message, top_k=2)
     suggested_steps = [result.content for result in knowledge_results]
     payment_status: PaymentStatus | None = None
     ticket: Ticket | None = None
@@ -59,6 +65,14 @@ def process_support_request(db: Session, request: SupportRequest) -> SupportResp
 
     if intent in {"billing", "billing_connectivity"}:
         payment = payment_service.get_latest_customer_payment(db, request.customer_id)
+        audit_service.record_audit_log(
+            db,
+            customer_id=request.customer_id,
+            action="check_payment",
+            tool_name="request_support_action",
+            status="success",
+            details="Checked the latest local sample payment status.",
+        )
         if payment is None:
             action_taken = "payment_verification_required"
             response_message = (
@@ -68,24 +82,45 @@ def process_support_request(db: Session, request: SupportRequest) -> SupportResp
         else:
             payment_status = payment.status
             if payment.status == PaymentStatus.PAID:
-                ticket_priority = (
+                requested_priority = (
                     TicketPriority.HIGH
                     if intent == "billing_connectivity"
                     else TicketPriority.MEDIUM
                 )
-                ticket = ticket_service.create_ticket(
+                ticket, reused = ticket_service.create_support_ticket_idempotently(
                     db,
                     customer_id=request.customer_id,
                     subject=_ticket_subject(intent),
                     description=request.message,
-                    priority=ticket_priority,
+                    priority=requested_priority,
                 )
-                action_taken = "ticket_created"
-                response_message = (
-                    "The latest local payment record is paid. "
-                    f"Support ticket {ticket.id} was created with "
-                    f"{ticket_priority.value} priority. No network changes were made."
+                ticket_priority = ticket.priority
+                audit_service.record_audit_log(
+                    db,
+                    customer_id=request.customer_id,
+                    action="create_ticket",
+                    tool_name="request_support_action",
+                    status="skipped" if reused else "success",
+                    details=(
+                        f"Reused open ticket {ticket.id}."
+                        if reused
+                        else f"Created ticket {ticket.id}."
+                    ),
                 )
+                if reused:
+                    action_taken = "existing_ticket_reused"
+                    response_message = (
+                        "The latest local payment record is paid. An open support "
+                        f"ticket {ticket.id} already exists for this request with "
+                        f"{ticket_priority.value} priority. No network changes were made."
+                    )
+                else:
+                    action_taken = "ticket_created"
+                    response_message = (
+                        "The latest local payment record is paid. "
+                        f"Support ticket {ticket.id} was created with "
+                        f"{ticket_priority.value} priority. No network changes were made."
+                    )
             else:
                 action_taken = "payment_review_required"
                 response_message = (
@@ -94,19 +129,38 @@ def process_support_request(db: Session, request: SupportRequest) -> SupportResp
                     "or contact billing support."
                 )
     else:
-        ticket_priority = TicketPriority.MEDIUM
-        ticket = ticket_service.create_ticket(
+        ticket, reused = ticket_service.create_support_ticket_idempotently(
             db,
             customer_id=request.customer_id,
             subject=_ticket_subject(intent),
             description=request.message,
-            priority=ticket_priority,
+            priority=TicketPriority.MEDIUM,
         )
-        action_taken = "ticket_created"
-        response_message = (
-            f"Support ticket {ticket.id} was created with medium priority. "
-            "No network changes were made."
+        ticket_priority = ticket.priority
+        audit_service.record_audit_log(
+            db,
+            customer_id=request.customer_id,
+            action="create_ticket",
+            tool_name="request_support_action",
+            status="skipped" if reused else "success",
+            details=(
+                f"Reused open ticket {ticket.id}."
+                if reused
+                else f"Created ticket {ticket.id}."
+            ),
         )
+        if reused:
+            action_taken = "existing_ticket_reused"
+            response_message = (
+                f"An open support ticket {ticket.id} already exists for this request "
+                f"with {ticket_priority.value} priority. No network changes were made."
+            )
+        else:
+            action_taken = "ticket_created"
+            response_message = (
+                f"Support ticket {ticket.id} was created with "
+                f"{ticket_priority.value} priority. No network changes were made."
+            )
 
     logger.info(
         "Support workflow completed",

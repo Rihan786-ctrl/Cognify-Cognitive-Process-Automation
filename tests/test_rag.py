@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from groq.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from app.main import create_app
 from app.schemas import RAGResponse, RAGSource
@@ -54,10 +55,121 @@ def test_generate_answer_uses_groq_chat_completion(
 
     assert answer == "Restart the router."
     assert captured_model == [llm_service.CHAT_MODEL]
-    assert "only the supplied knowledge context" in captured_messages[0]["content"]
-    assert "cannot execute actions" in captured_messages[0]["content"]
+    assert "backend will separately provide the verified summary" in captured_messages[0]["content"]
+    assert "do not restate them" in captured_messages[0]["content"]
     assert "Do not add technical details" in captured_messages[0]["content"]
     assert "Source: internet_troubleshooting.txt" in captured_messages[1]["content"]
+
+
+def test_generated_guidance_drops_unsupported_technical_instructions() -> None:
+    guidance = (
+        "Restart the router and check the WAN light.\n"
+        "Connect directly to the modem and replace the cable.\n"
+        "Wait 30 seconds, then factory reset the router."
+    )
+    retrieved_context = (
+        "Check whether the WAN light indicates a connection problem. "
+        "Restart the router and allow it a few minutes to reconnect. "
+        "Check whether another device can access the network."
+    )
+
+    answer, omitted = llm_service.validate_generated_guidance(
+        guidance,
+        retrieved_context,
+    )
+
+    assert omitted
+    assert "Restart the router and check the WAN light." in answer
+    assert "modem" not in answer
+    assert "30 seconds" not in answer
+    assert "factory reset" not in answer
+
+
+def test_tool_calling_agent_executes_tool_and_returns_final_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool_call = SimpleNamespace(
+        id="call-search",
+        function=SimpleNamespace(
+            name="search_support_knowledge",
+            arguments='{"query":"router connection"}',
+        ),
+    )
+    responses = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=None, tool_calls=[tool_call])
+                )
+            ]
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Check the router status lights.",
+                        tool_calls=None,
+                    )
+                )
+            ]
+        ),
+    ]
+    captured_messages: list[list[ChatCompletionMessageParam]] = []
+    captured_tool_choices: list[str] = []
+
+    def fake_create(
+        *,
+        model: str,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+        tool_choice: str,
+    ) -> SimpleNamespace:
+        assert model == llm_service.CHAT_MODEL
+        assert tools
+        captured_messages.append(list(messages))
+        captured_tool_choices.append(tool_choice)
+        return responses.pop(0)
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=fake_create),
+        )
+    )
+    monkeypatch.setattr(llm_service, "get_groq_client", lambda: fake_client)
+    executed_tools: list[tuple[str, str]] = []
+
+    def execute_tool(name: str, arguments: str) -> str:
+        executed_tools.append((name, arguments))
+        return '{"results":[]}'
+
+    result = llm_service.run_tool_calling_agent(
+        question="My router connection is down.",
+        conversation_history=[("customer", "My internet stopped.")],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_support_knowledge",
+                    "description": "Search local support documents.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+        execute_tool=execute_tool,
+    )
+
+    assert result.answer == "Check the router status lights."
+    assert result.tool_names == ("search_support_knowledge",)
+    assert executed_tools == [
+        ("search_support_knowledge", '{"query":"router connection"}')
+    ]
+    assert captured_tool_choices == ["auto", "auto"]
+    assert [
+        message["role"] for message in captured_messages[1]
+    ] == ["system", "user", "assistant", "tool"]
+    tool_message = captured_messages[1][-1]
+    assert tool_message["role"] == "tool"
+    assert tool_message["tool_call_id"] == "call-search"
 
 
 def test_rag_service_uses_local_tfidf_matches(
@@ -65,17 +177,19 @@ def test_rag_service_uses_local_tfidf_matches(
 ) -> None:
     captured: dict[str, str] = {}
 
-    def fake_answer(question: str, context: str) -> str:
+    def fake_answer(question: str, context: str, **_: object) -> str:
         captured["question"] = question
         captured["context"] = context
-        return "The payment policy says to check the latest payment record."
+        return "Payment is confirmed.\nRestart the router."
 
     monkeypatch.setattr(rag_service, "generate_answer", fake_answer)
     question = "I paid my bill but service is still disconnected"
 
     response = rag_service.ask_knowledge_base(question, top_k=2)
 
-    assert response.answer.startswith("The payment policy")
+    assert response.answer.startswith("Restart the router.")
+    assert "Payment is confirmed" not in response.answer
+    assert "could not be verified" in response.answer
     assert any(source.source == "payment_policy.txt" for source in response.sources)
     assert all(0 <= source.similarity <= 1 for source in response.sources)
     assert captured["question"] == question

@@ -1,5 +1,5 @@
 from app.schemas import RAGResponse, RAGSource
-from app.services.llm_service import generate_answer
+from app.services.llm_service import generate_answer, validate_generated_guidance
 from app.services.knowledge_service import search_knowledge_base
 
 
@@ -15,7 +15,12 @@ def ask_knowledge_base(question: str, top_k: int = 3) -> RAGResponse:
         f"Source: {result.source}\nContent:\n{result.content}"
         for result in results
     )
-    answer = generate_answer(question=question, context=context)
+    generated_answer = generate_answer(
+        question=question,
+        context=context,
+        trusted_facts="No payment verification, ticket creation, or network action was performed.",
+    )
+    answer, _ = validate_generated_guidance(generated_answer, context)
     return RAGResponse(
         answer=answer,
         sources=[

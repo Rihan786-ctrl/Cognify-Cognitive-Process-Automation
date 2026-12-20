@@ -3,7 +3,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.models import MessageRole, PaymentStatus, TicketPriority, TicketStatus
+from app.models import (
+    MessageRole,
+    PaymentStatus,
+    TicketPriority,
+    TicketStatus,
+)
 from app.services.intents import SupportIntent
 
 
@@ -118,6 +123,7 @@ class SupportResponse(BaseModel):
     payment_status: PaymentStatus | None = None
     action_taken: Literal[
         "ticket_created",
+        "existing_ticket_reused",
         "payment_review_required",
         "payment_verification_required",
     ]
@@ -153,6 +159,31 @@ class RAGSource(BaseModel):
 class RAGResponse(BaseModel):
     answer: str
     sources: list[RAGSource]
+
+
+class ChatRequest(BaseModel):
+    customer_id: int = Field(gt=0)
+    message: str = Field(min_length=2, max_length=2000)
+    conversation_id: str | None = Field(default=None, min_length=36, max_length=36)
+
+
+class ChatResponse(BaseModel):
+    conversation_id: str
+    intent: str
+    action_taken: Literal[
+        "ticket_created",
+        "existing_ticket_reused",
+        "payment_review_required",
+        "payment_verification_required",
+        "human_escalation_pending",
+        "human_escalation_assigned",
+    ] | None = None
+    ticket_id: str | None = None
+    payment_status: PaymentStatus | Literal["not_found"] | None = None
+    escalation_id: int | None = None
+    escalation_status: Literal["pending", "assigned", "resolved"] | None = None
+    answer: str
+    sources: list[RAGSource] = Field(default_factory=list)
 
 
 class TicketRead(BaseModel):
@@ -194,6 +225,47 @@ class ConversationRead(BaseModel):
     customer_id: int
     created_at: datetime
     messages: list[ConversationMessageRead]
+
+
+class EscalationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    escalation_id: int
+    customer_id: int
+    ticket_id: str
+    reason: str
+    status: Literal["pending", "assigned", "resolved"]
+    assigned_to: str | None
+    created_at: datetime
+
+
+class EscalationStatusUpdate(BaseModel):
+    status: Literal["pending", "assigned", "resolved"]
+    assigned_to: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_assignment(self) -> "EscalationStatusUpdate":
+        if self.assigned_to is not None:
+            self.assigned_to = self.assigned_to.strip()
+            if not self.assigned_to:
+                raise ValueError("assigned_to cannot be blank")
+        if self.status == "assigned" and self.assigned_to is None:
+            raise ValueError("assigned_to is required when status is assigned")
+        if self.status == "pending" and self.assigned_to is not None:
+            raise ValueError("assigned_to must be omitted while status is pending")
+        return self
+
+
+class AutomationLogRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    log_id: int
+    customer_id: int | None
+    action: str
+    tool_name: str | None
+    status: str
+    details: str | None
+    created_at: datetime
 
 
 class AssistantChatRequest(BaseModel):

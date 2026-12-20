@@ -12,20 +12,27 @@ from app.models import (
     Conversation,
     ConversationMessage,
     Customer,
+    Escalation,
     MessageRole,
     Payment,
     PaymentStatus,
     Ticket,
+    AutomationLog,
 )
 from app.schemas import (
     AssistantChatRequest,
     AssistantChatResponse,
+    AutomationLogRead,
+    ChatRequest,
+    ChatResponse,
     ConversationCreate,
     ConversationMessageCreate,
     ConversationRead,
     CustomerCreate,
     CustomerRead,
     CustomerUpdate,
+    EscalationRead,
+    EscalationStatusUpdate,
     KnowledgeResult,
     KnowledgeSearchRequest,
     PaymentCreate,
@@ -41,9 +48,14 @@ from app.schemas import (
     TicketUpdate,
 )
 from app.services.assistant import LocalAssistant
-from app.services import payment_service, ticket_service
+from app.services import audit_service, escalation_service, payment_service, ticket_service
 from app.services.knowledge_service import search_knowledge_base
+from app.services.llm_service import AgentProtocolError
 from app.services.rag_service import ask_knowledge_base
+from app.workflows.conversational_support_workflow import (
+    ConversationNotFoundError,
+    process_chat,
+)
 from app.workflows.support_workflow import CustomerNotFoundError, process_support_request
 
 
@@ -77,6 +89,37 @@ def ask_rag_question(request: RAGRequest) -> RAGResponse:
             detail="The Groq provider request failed",
         ) from error
     except (RuntimeError, FileNotFoundError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+
+
+@router.post("/chat", response_model=ChatResponse, tags=["Conversational Support"])
+def chat_with_support(
+    request: ChatRequest,
+    db: Session = Depends(get_db),
+) -> ChatResponse:
+    try:
+        return process_chat(db, request)
+    except (CustomerNotFoundError, ConversationNotFoundError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from error
+    except AgentProtocolError as error:
+        logger.error("Groq agent returned an invalid tool-calling response")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The Groq agent returned an invalid response",
+        ) from error
+    except APIError as error:
+        logger.error("Groq conversational support failed: %s", type(error).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The Groq provider request failed",
+        ) from error
+    except RuntimeError as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(error),
@@ -399,6 +442,56 @@ def update_ticket_status(
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
     return ticket_service.update_ticket_status(db, ticket, payload.status)
+
+
+@router.get(
+    "/escalations",
+    response_model=list[EscalationRead],
+    tags=["human support"],
+)
+def list_escalations(
+    db: Session = Depends(get_db),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=100),
+) -> list[Escalation]:
+    return escalation_service.list_escalations(db, offset=offset, limit=limit)
+
+
+@router.patch(
+    "/escalations/{escalation_id}/status",
+    response_model=EscalationRead,
+    tags=["human support"],
+)
+def update_escalation_status(
+    escalation_id: int,
+    payload: EscalationStatusUpdate,
+    db: Session = Depends(get_db),
+) -> Escalation:
+    escalation = escalation_service.update_escalation_status(
+        db,
+        escalation_id=escalation_id,
+        status=payload.status,
+        assigned_to=payload.assigned_to,
+    )
+    if escalation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Escalation not found",
+        )
+    return escalation
+
+
+@router.get(
+    "/automation-logs",
+    response_model=list[AutomationLogRead],
+    tags=["automation audit"],
+)
+def list_automation_logs(
+    db: Session = Depends(get_db),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=100),
+) -> list[AutomationLog]:
+    return audit_service.list_audit_logs(db, offset=offset, limit=limit)
 
 
 @router.post(

@@ -32,6 +32,9 @@ customer-service system.
 9. Keep external IBM services optional until credentials and service access are
    available. Local behavior must be clearly identified as a prototype, not as
    watsonx behavior.
+10. Create or reuse a high-priority ticket and a pending escalation when a
+    customer explicitly requests human support or reports an unresolved issue.
+    Pending means awaiting assignment, not accepted by an agent.
 
 ## Example acceptance scenario
 
@@ -44,8 +47,9 @@ days. I already paid my bill. Please fix this":
   record.
 - It creates a ticket if the connection remains unresolved or requires an
   agent.
-- It gives the customer the ticket reference and explains that a human agent
-  will follow up.
+- It gives the customer the ticket reference and accurately states whether the
+  escalation is awaiting assignment or has been assigned. It must not promise
+  that an agent has accepted or will contact the customer.
 - The conversation and ticket remain available after the app restarts.
 
 ## Reliability and safety requirements
@@ -60,6 +64,8 @@ days. I already paid my bill. Please fix this":
 - API inputs must be validated, and failures must use meaningful HTTP errors.
 - Tests must cover successful ticket creation, escalation, and missing or
   unknown customer data.
+- Audit events must not include raw customer messages, raw tool arguments,
+  payment details, or credentials.
 
 ## Out of scope for the MVP
 
