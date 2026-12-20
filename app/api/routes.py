@@ -1,6 +1,8 @@
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from groq import APIError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -29,6 +31,8 @@ from app.schemas import (
     PaymentCreate,
     PaymentRead,
     PaymentVerificationRead,
+    RAGRequest,
+    RAGResponse,
     SupportRequest,
     SupportResponse,
     TicketCreate,
@@ -39,11 +43,13 @@ from app.schemas import (
 from app.services.assistant import LocalAssistant
 from app.services import payment_service, ticket_service
 from app.services.knowledge_service import search_knowledge_base
+from app.services.rag_service import ask_knowledge_base
 from app.workflows.support_workflow import CustomerNotFoundError, process_support_request
 
 
 router = APIRouter()
 assistant = LocalAssistant()
+logger = logging.getLogger(__name__)
 
 
 @router.get("/health", tags=["health"])
@@ -58,6 +64,23 @@ def health_check() -> dict[str, str]:
 )
 def search_knowledge(request: KnowledgeSearchRequest) -> list[KnowledgeResult]:
     return search_knowledge_base(query=request.query, top_k=request.top_k)
+
+
+@router.post("/rag/ask", response_model=RAGResponse, tags=["RAG"])
+def ask_rag_question(request: RAGRequest) -> RAGResponse:
+    try:
+        return ask_knowledge_base(question=request.question, top_k=request.top_k)
+    except APIError as error:
+        logger.error("Groq RAG request failed: %s", type(error).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The Groq provider request failed",
+        ) from error
+    except (RuntimeError, FileNotFoundError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
 
 
 @router.post(

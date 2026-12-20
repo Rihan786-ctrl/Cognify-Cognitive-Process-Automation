@@ -140,6 +140,21 @@ class KnowledgeResult(BaseModel):
     score: float
 
 
+class RAGRequest(BaseModel):
+    question: str = Field(min_length=5, max_length=2000)
+    top_k: int = Field(default=3, ge=1, le=5)
+
+
+class RAGSource(BaseModel):
+    source: str
+    similarity: float
+
+
+class RAGResponse(BaseModel):
+    answer: str
+    sources: list[RAGSource]
+
+
 class TicketRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

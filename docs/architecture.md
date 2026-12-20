@@ -38,8 +38,10 @@ FastAPI application
 - **SQLite:** persists customers, sample payment records, conversations,
   tickets, and workflow audit events for local development.
 - **Knowledge base:** retrieves local text documents with TF-IDF and cosine
-  similarity. This CPU-friendly baseline is not embedding-based semantic
-  search or a live IBM knowledge search.
+  similarity. The optional `/rag/ask` endpoint combines this local retrieval
+  with Groq chat completion; it requires a configured Groq API key and does not
+  replace the local assistant. Groq chat completion does not provide the
+  embedding endpoint required for semantic vector search.
 - **IBM integration:** is an optional later integration. Secrets belong in
   environment configuration and must not be committed. When IBM services are
   enabled, the application should report their actual availability and errors.
@@ -108,6 +110,10 @@ Versioned routes are under `/api/v1`:
 - `POST /knowledge/search` returns matching local text documents with TF-IDF
   scores. The support workflow includes its top two matches as
   `suggested_steps`.
+- `POST /rag/ask` retrieves local TF-IDF matches and returns a
+  Groq-generated answer with source filenames and similarity scores. This
+  endpoint sends the question and retrieved knowledge snippets to Groq; without
+  a configured API key, it returns `503`.
 
 The local database defaults to `data/cognify.db`. Set
 `COGNIFY_DATABASE_URL` to use another SQLAlchemy database URL. Sample records
@@ -123,8 +129,9 @@ method. Payment and ticket database operations are kept in service modules so
 future workflows can reuse them without calling HTTP routes.
 The knowledge corpus is stored as UTF-8 `.txt` files in
 `data/knowledge_base/`. Results are ranked with scikit-learn's TF-IDF vectorizer
-and cosine similarity; embedding retrieval and LLM answer generation are later
-steps.
+and cosine similarity. The optional Groq-backed RAG endpoint uses those local
+results as context for answer generation. TF-IDF matches by token overlap and
+is not semantic embedding search.
 
 Run the API from the project root with `uvicorn app.main:app --reload`. Install
 test dependencies with `pip install -r requirements-dev.txt`, then run
