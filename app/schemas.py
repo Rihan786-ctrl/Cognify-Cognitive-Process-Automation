@@ -108,6 +108,38 @@ class TicketStatusUpdate(BaseModel):
     status: TicketStatus
 
 
+class SupportRequest(BaseModel):
+    customer_id: int = Field(gt=0)
+    message: str = Field(min_length=5, max_length=2000)
+
+
+class SupportResponse(BaseModel):
+    intent: str
+    payment_status: PaymentStatus | None = None
+    action_taken: Literal[
+        "ticket_created",
+        "payment_review_required",
+        "payment_verification_required",
+    ]
+    ticket_id: str | None = None
+    ticket_priority: TicketPriority | None = None
+    response_message: str
+    suggested_steps: list[str] = Field(default_factory=list)
+
+
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(min_length=3, max_length=1000)
+    top_k: int = Field(default=3, ge=1, le=5)
+
+
+class KnowledgeResult(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source: str
+    content: str
+    score: float
+
+
 class TicketRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

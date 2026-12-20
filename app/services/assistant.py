@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 
 from app.services.intents import SupportIntent
-from app.services.knowledge import KnowledgeArticle, KnowledgeBase
+from app.services.knowledge_service import KnowledgeSearchResult, search_knowledge_base
 
 
 INTENT_TERMS: dict[SupportIntent, set[str]] = {
@@ -51,7 +51,7 @@ MAX_KNOWLEDGE_RESULTS = 3
 class AssistantResult:
     reply: str
     intents: list[SupportIntent]
-    sources: list[KnowledgeArticle]
+    sources: list[KnowledgeSearchResult]
     used_context: bool
 
     @property
@@ -79,9 +79,6 @@ def _is_contextual_follow_up(message: str) -> bool:
 
 
 class LocalAssistant:
-    def __init__(self, knowledge_base: KnowledgeBase | None = None) -> None:
-        self.knowledge_base = knowledge_base or KnowledgeBase()
-
     def respond(self, message: str, previous_customer_messages: list[str]) -> AssistantResult:
         intents = classify_intents(message)
         used_context = False
@@ -94,20 +91,20 @@ class LocalAssistant:
                 used_context = True
                 query = f"{previous_message} {message}"
 
-        sources = self.knowledge_base.search(query, intents)[:MAX_KNOWLEDGE_RESULTS]
+        sources = search_knowledge_base(query, top_k=MAX_KNOWLEDGE_RESULTS)
         if sources:
-            answer = "\n\n".join(article.answer for article in sources)
+            answer = "\n\n".join(article.content for article in sources)
             if used_context:
                 answer = f"Using the earlier details you shared:\n\n{answer}"
         else:
             answer = (
-                "I couldn't find a matching answer in the local support FAQs. "
+                "I couldn't find a matching answer in the local support documents. "
                 "Could you tell me whether this is mainly a connectivity, payment, "
                 "or account issue?"
             )
 
         limitation = (
-            "Note: This local prototype uses FAQs only. It has not checked live "
+            "Note: This local prototype uses TF-IDF document retrieval only. It has not checked live "
             "account, payment, or network data, and it has not created a support ticket."
         )
         return AssistantResult(

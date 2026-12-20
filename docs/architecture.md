@@ -37,9 +37,9 @@ FastAPI application
   integration.
 - **SQLite:** persists customers, sample payment records, conversations,
   tickets, and workflow audit events for local development.
-- **Knowledge base:** starts with local troubleshooting documents. Retrieval
-  currently uses transparent local keyword matching; it is not an embedding
-  model or a live IBM knowledge search.
+- **Knowledge base:** retrieves local text documents with TF-IDF and cosine
+  similarity. This CPU-friendly baseline is not embedding-based semantic
+  search or a live IBM knowledge search.
 - **IBM integration:** is an optional later integration. Secrets belong in
   environment configuration and must not be committed. When IBM services are
   enabled, the application should report their actual availability and errors.
@@ -99,6 +99,15 @@ Versioned routes are under `/api/v1`:
   stores both turns in the associated conversation. The response identifies
   `mode: local_faq`; it does not check live account/payment/network data or
   create tickets.
+- `POST /support/process` runs a deterministic local workflow: billing
+  complaints check the newest sample payment. A paid billing/connectivity
+  complaint creates a high-priority ticket; a pending/failed payment requests
+  payment review without creating a ticket; no payment record requests
+  verification. Connectivity-only and general complaints create
+  medium-priority tickets. Outcomes are recorded in application logs.
+- `POST /knowledge/search` returns matching local text documents with TF-IDF
+  scores. The support workflow includes its top two matches as
+  `suggested_steps`.
 
 The local database defaults to `data/cognify.db`. Set
 `COGNIFY_DATABASE_URL` to use another SQLAlchemy database URL. Sample records
@@ -112,6 +121,10 @@ source as `local_sample_data`; it does not contact a payment provider.
 `POST /payments` adds a simulated record only; it never charges a payment
 method. Payment and ticket database operations are kept in service modules so
 future workflows can reuse them without calling HTTP routes.
+The knowledge corpus is stored as UTF-8 `.txt` files in
+`data/knowledge_base/`. Results are ranked with scikit-learn's TF-IDF vectorizer
+and cosine similarity; embedding retrieval and LLM answer generation are later
+steps.
 
 Run the API from the project root with `uvicorn app.main:app --reload`. Install
 test dependencies with `pip install -r requirements-dev.txt`, then run

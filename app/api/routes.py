@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -22,9 +24,13 @@ from app.schemas import (
     CustomerCreate,
     CustomerRead,
     CustomerUpdate,
+    KnowledgeResult,
+    KnowledgeSearchRequest,
     PaymentCreate,
     PaymentRead,
     PaymentVerificationRead,
+    SupportRequest,
+    SupportResponse,
     TicketCreate,
     TicketRead,
     TicketStatusUpdate,
@@ -32,6 +38,8 @@ from app.schemas import (
 )
 from app.services.assistant import LocalAssistant
 from app.services import payment_service, ticket_service
+from app.services.knowledge_service import search_knowledge_base
+from app.workflows.support_workflow import CustomerNotFoundError, process_support_request
 
 
 router = APIRouter()
@@ -41,6 +49,33 @@ assistant = LocalAssistant()
 @router.get("/health", tags=["health"])
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.post(
+    "/knowledge/search",
+    response_model=list[KnowledgeResult],
+    tags=["knowledge"],
+)
+def search_knowledge(request: KnowledgeSearchRequest) -> list[KnowledgeResult]:
+    return search_knowledge_base(query=request.query, top_k=request.top_k)
+
+
+@router.post(
+    "/support/process",
+    response_model=SupportResponse,
+    tags=["support"],
+)
+def process_customer_support(
+    request: SupportRequest,
+    db: Session = Depends(get_db),
+) -> SupportResponse:
+    try:
+        return process_support_request(db, request)
+    except CustomerNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from error
 
 
 @router.post("/assistant/chat", response_model=AssistantChatResponse, tags=["assistant"])
@@ -96,7 +131,7 @@ def chat_with_assistant(
         primary_intent=result.primary_intent,
         intents=result.intents,
         sources=[
-            {"id": article.id, "title": article.title}
+            {"id": Path(article.source).stem, "title": article.title}
             for article in result.sources
         ],
         used_context=result.used_context,

@@ -1,0 +1,9 @@
+Title: Internet Connectivity Troubleshooting
+
+When a customer cannot reach websites, first check whether the router has power
+and whether its internet or WAN light indicates a connection problem. Restart
+the router, allow it a few minutes to reconnect, then check whether another
+device can access the same network. Do not ask customers to open the router or
+modify its hardware. If access is still unavailable, create a technical support
+ticket. If multiple customers in the same area report an outage, alert the
+network operations team.

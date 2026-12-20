@@ -1,0 +1,8 @@
+Title: Payment Verification Policy
+
+For a customer who says service is disconnected after paying, check the latest
+payment record and its status. Never say a payment succeeded unless a record
+confirms it. If payment is pending, explain that processing may take time and
+offer the billing department as the next contact. If the latest payment is
+confirmed but service remains disconnected, create a high-priority technical
+support ticket.

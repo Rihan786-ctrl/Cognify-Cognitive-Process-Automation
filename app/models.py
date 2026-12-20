@@ -29,6 +29,7 @@ class TicketStatus(str, Enum):
 
 class TicketPriority(str, Enum):
     LOW = "low"
+    MEDIUM = "medium"
     NORMAL = "normal"
     HIGH = "high"
     URGENT = "urgent"

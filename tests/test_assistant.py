@@ -41,8 +41,8 @@ def test_chat_detects_multiple_intents_and_returns_local_sources(client: TestCli
     assert result["primary_intent"] == "connectivity"
     assert set(result["intents"]) == {"connectivity", "payment"}
     assert {source["id"] for source in result["sources"]} >= {
-        "connectivity-basics",
-        "payment-confirmation",
+        "internet_troubleshooting",
+        "payment_policy",
     }
     assert result["mode"] == "local_faq"
     assert "has not checked live" in result["reply"]

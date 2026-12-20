@@ -1,0 +1,8 @@
+Title: Support Ticket Escalation Policy
+
+Escalate a support request when the problem remains after basic troubleshooting,
+internet disconnections or service interruptions recur, or the customer asks to
+speak with a person.
+Include the reported issue and troubleshooting already attempted in the ticket.
+High-priority tickets need support-team review. Respond calmly and respectfully
+when a customer is dissatisfied.
