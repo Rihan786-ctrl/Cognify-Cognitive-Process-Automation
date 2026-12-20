@@ -35,6 +35,11 @@ customer-service system.
 10. Create or reuse a high-priority ticket and a pending escalation when a
     customer explicitly requests human support or reports an unresolved issue.
     Pending means awaiting assignment, not accepted by an agent.
+11. Authenticate customers with short-lived JWT bearer tokens, restrict
+    customer-owned records to their owner, and restrict staff operations to
+    operator-provisioned agent/admin roles.
+12. Track database schema changes with reviewed Alembic migrations; application
+    startup must not create or alter tables implicitly.
 
 ## Example acceptance scenario
 
@@ -58,7 +63,10 @@ days. I already paid my bill. Please fix this":
   clearly labeled local-mode response; it must not imply that a real payment
   provider or IBM service was contacted.
 - The workflow must not change payment or network service state in the MVP.
-- Customer-facing responses must not expose another customer's data.
+- Customer-facing responses must not expose another customer's data; protected
+  APIs must enforce ownership based on authenticated identity.
+- Public registration must not grant staff roles. Privileged roles are
+  provisioned through the local operator command.
 - Ticket creation must preserve enough context for an agent to understand the
   issue.
 - API inputs must be validated, and failures must use meaningful HTTP errors.
@@ -70,8 +78,9 @@ days. I already paid my bill. Please fix this":
 ## Out of scope for the MVP
 
 - Real payment collection, refunds, or network-control actions.
-- Production authentication, authorization, deployment, or regulatory
-  certification.
+- Production identity-provider integration, deployment hardening, or
+  regulatory certification. The local JWT implementation is a prototype and
+  is not production-ready.
 - Training or fine-tuning a language model.
 - Claiming IBM watsonx Assistant or Orchestrate functionality before those
   services are configured and invoked.

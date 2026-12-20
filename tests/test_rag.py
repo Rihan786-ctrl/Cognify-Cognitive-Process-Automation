@@ -1,26 +1,21 @@
-from collections.abc import Iterator
+import logging
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from groq import APIError
 from groq.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
-from app.main import create_app
+from app.core.exceptions import ServiceUnavailableError
 from app.schemas import RAGResponse, RAGSource
 from app.services import llm_service, rag_service
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    application = create_app("sqlite://")
-    with TestClient(application) as test_client:
-        yield test_client
 
 
 def test_groq_client_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
-    with pytest.raises(RuntimeError, match="GROQ_API_KEY is not configured"):
+    with pytest.raises(ServiceUnavailableError, match="credentials are not configured"):
         llm_service.get_groq_client()
 
 
@@ -59,6 +54,65 @@ def test_generate_answer_uses_groq_chat_completion(
     assert "do not restate them" in captured_messages[0]["content"]
     assert "Do not add technical details" in captured_messages[0]["content"]
     assert "Source: internet_troubleshooting.txt" in captured_messages[1]["content"]
+
+
+def test_generate_answer_maps_groq_api_error_without_logging_provider_details(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider_error = APIError(
+        "private provider response",
+        httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        body={"api_key": "do-not-log-this"},
+    )
+
+    def fail_create(**_: object) -> None:
+        raise provider_error
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=fail_create),
+        )
+    )
+    monkeypatch.setattr(llm_service, "get_groq_client", lambda: fake_client)
+    caplog.set_level(logging.ERROR, logger="app.services.llm_service")
+
+    with pytest.raises(ServiceUnavailableError):
+        llm_service.generate_answer("Help with my connection", "Network guidance.")
+
+    assert "private provider response" not in caplog.text
+    assert "do-not-log-this" not in caplog.text
+
+
+def test_agent_maps_groq_api_error_to_service_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_error = APIError(
+        "provider unavailable",
+        httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        body=None,
+    )
+
+    def fail_create(**_: object) -> None:
+        raise provider_error
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=fail_create),
+        )
+    )
+    monkeypatch.setattr(llm_service, "get_groq_client", lambda: fake_client)
+
+    def unexpected_tool_call(name: str, arguments: str) -> str:
+        raise AssertionError(f"Unexpected tool call: {name} {arguments}")
+
+    with pytest.raises(ServiceUnavailableError):
+        llm_service.run_tool_calling_agent(
+            question="My internet is disconnected.",
+            conversation_history=[],
+            tools=[],
+            execute_tool=unexpected_tool_call,
+        )
 
 
 def test_generated_guidance_drops_unsupported_technical_instructions() -> None:
@@ -250,7 +304,45 @@ def test_rag_endpoint_reports_missing_groq_key(
     )
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "GROQ_API_KEY is not configured"
+    assert response.json()["detail"] == (
+        "A required service is temporarily unavailable."
+    )
+
+
+def test_rag_endpoint_returns_safe_503_on_groq_api_error(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider_error = APIError(
+        "private provider response",
+        httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        body={"api_key": "do-not-leak-this"},
+    )
+
+    def fail_create(**_: object) -> None:
+        raise provider_error
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=fail_create),
+        )
+    )
+    monkeypatch.setattr(llm_service, "get_groq_client", lambda: fake_client)
+    caplog.set_level(logging.INFO)
+
+    response = client.post(
+        "/api/v1/rag/ask",
+        json={"question": "How can I troubleshoot my internet connection?"},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "A required service is temporarily unavailable."
+    }
+    assert response.headers["X-Request-ID"]
+    assert "private provider response" not in response.text
+    assert "do-not-leak-this" not in caplog.text
 
 
 def test_rag_endpoint_validates_top_k(client: TestClient) -> None:

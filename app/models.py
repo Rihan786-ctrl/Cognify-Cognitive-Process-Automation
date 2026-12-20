@@ -40,6 +40,12 @@ class MessageRole(str, Enum):
     ASSISTANT = "assistant"
 
 
+class CustomerRole(str, Enum):
+    CUSTOMER = "customer"
+    AGENT = "agent"
+    ADMIN = "admin"
+
+
 class Customer(Base):
     __tablename__ = "customers"
 
@@ -52,6 +58,29 @@ class Customer(Base):
     payments: Mapped[list["Payment"]] = relationship(back_populates="customer")
     tickets: Mapped[list["Ticket"]] = relationship(back_populates="customer")
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="customer")
+    credential: Mapped["CustomerCredential | None"] = relationship(
+        back_populates="customer",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+
+
+class CustomerCredential(Base):
+    __tablename__ = "customer_credentials"
+
+    credential_id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+    )
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[CustomerRole] = mapped_column(
+        SqlEnum(CustomerRole, native_enum=False),
+        default=CustomerRole.CUSTOMER,
+    )
+
+    customer: Mapped[Customer] = relationship(back_populates="credential")
 
 
 class Payment(Base):

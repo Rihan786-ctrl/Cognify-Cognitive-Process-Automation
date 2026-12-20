@@ -37,7 +37,7 @@ def _validated_guidance(guidance: str, retrieved_context: str) -> str:
 
 def _execute_audited_tool(
     db: Session,
-    request: ChatRequest,
+    customer_id: int,
     tool_context: AgentToolContext,
     name: str,
     arguments_json: str,
@@ -52,7 +52,7 @@ def _execute_audited_tool(
     finally:
         audit_service.record_audit_log(
             db,
-            customer_id=request.customer_id,
+            customer_id=customer_id,
             action="agent_tool_execution",
             tool_name=name[:100],
             status=status,
@@ -64,9 +64,14 @@ def _execute_audited_tool(
         )
 
 
-def process_chat(db: Session, request: ChatRequest) -> ChatResponse:
-    if db.get(Customer, request.customer_id) is None:
-        raise CustomerNotFoundError(f"Customer {request.customer_id} not found")
+def process_chat(
+    db: Session,
+    request: ChatRequest,
+    *,
+    customer_id: int,
+) -> ChatResponse:
+    if db.get(Customer, customer_id) is None:
+        raise CustomerNotFoundError(f"Customer {customer_id} not found")
 
     if request.conversation_id is None:
         conversation = None
@@ -74,14 +79,14 @@ def process_chat(db: Session, request: ChatRequest) -> ChatResponse:
         conversation = conversation_service.get_conversation(
             db,
             request.conversation_id,
-            request.customer_id,
+            customer_id,
         )
         if conversation is None:
             raise ConversationNotFoundError("Conversation not found for this customer")
 
     require_groq_api_key()
     if conversation is None:
-        conversation = conversation_service.create_conversation(db, request.customer_id)
+        conversation = conversation_service.create_conversation(db, customer_id)
 
     history_messages = conversation_service.get_recent_messages(
         db,
@@ -99,14 +104,18 @@ def process_chat(db: Session, request: ChatRequest) -> ChatResponse:
         request.message,
     )
 
-    tool_context = AgentToolContext(db=db, request=request)
+    tool_context = AgentToolContext(
+        db=db,
+        request=request,
+        customer_id=customer_id,
+    )
     agent_result: AgentRunResult = run_tool_calling_agent(
         question=request.message,
         conversation_history=conversation_history,
         tools=AGENT_TOOLS,
         execute_tool=lambda name, arguments: _execute_audited_tool(
             db,
-            request,
+            customer_id,
             tool_context,
             name,
             arguments,
@@ -188,7 +197,7 @@ def process_chat(db: Session, request: ChatRequest) -> ChatResponse:
     logger.info(
         "Conversational support completed",
         extra={
-            "customer_id": request.customer_id,
+            "customer_id": customer_id,
             "conversation_id": conversation.id,
             "intent": support_result.intent if support_result else classify_issue(request.message),
             "action_taken": action_taken,

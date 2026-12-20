@@ -3,12 +3,11 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.main import app
-from app.models import Base, Customer, Payment, PaymentStatus
+from app.models import Customer, Payment, PaymentStatus
 
 
 def seed_demo_data() -> None:
     with app.state.session_factory() as session:
-        Base.metadata.create_all(bind=session.get_bind())
         customer = session.scalar(
             select(Customer).where(Customer.customer_number == "ISP-1001")
         )

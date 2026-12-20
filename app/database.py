@@ -6,8 +6,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from dotenv import load_dotenv
 
 
+load_dotenv()
 DATABASE_URL = os.getenv("COGNIFY_DATABASE_URL", "sqlite:///./data/cognify.db")
 
 

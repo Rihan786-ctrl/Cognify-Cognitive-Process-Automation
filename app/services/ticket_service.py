@@ -1,4 +1,5 @@
 import hashlib
+import logging
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -12,6 +13,7 @@ from app.models import (
     TicketStatus,
 )
 
+logger = logging.getLogger(__name__)
 
 TicketChanges = dict[str, TicketStatus | TicketPriority | str | None]
 
@@ -33,6 +35,7 @@ def create_ticket(
     db.add(ticket)
     db.commit()
     db.refresh(ticket)
+    _log_ticket_created(ticket)
     return ticket
 
 
@@ -57,6 +60,7 @@ def create_support_ticket_idempotently(
         description=description,
     )
     if existing_ticket is not None:
+        _log_ticket_reused(existing_ticket)
         return existing_ticket, True
 
     existing_key = db.get(TicketIdempotencyKey, idempotency_key)
@@ -66,6 +70,7 @@ def create_support_ticket_idempotently(
             TicketStatus.OPEN,
             TicketStatus.IN_PROGRESS,
         }:
+            _log_ticket_reused(existing_ticket)
             return existing_ticket, True
         db.delete(existing_key)
         db.flush()
@@ -97,8 +102,10 @@ def create_support_ticket_idempotently(
             TicketStatus.IN_PROGRESS,
         }:
             raise
+        _log_ticket_reused(existing_ticket)
         return existing_ticket, True
     db.refresh(ticket)
+    _log_ticket_created(ticket)
     return ticket, False
 
 
@@ -209,3 +216,26 @@ def _ticket_idempotency_key(
 
 def _normalize_ticket_text(description: str) -> str:
     return " ".join(description.casefold().split())
+
+
+def _log_ticket_created(ticket: Ticket) -> None:
+    logger.info(
+        "Support ticket created",
+        extra={
+            "action_taken": "ticket_created",
+            "customer_id": ticket.customer_id,
+            "priority": ticket.priority.value,
+            "ticket_id": ticket.id,
+        },
+    )
+
+
+def _log_ticket_reused(ticket: Ticket) -> None:
+    logger.info(
+        "Existing support ticket reused",
+        extra={
+            "action_taken": "existing_ticket_reused",
+            "customer_id": ticket.customer_id,
+            "ticket_id": ticket.id,
+        },
+    )

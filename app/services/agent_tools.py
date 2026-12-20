@@ -125,6 +125,7 @@ class _EscalationArguments(BaseModel):
 class AgentToolContext:
     db: Session
     request: ChatRequest
+    customer_id: int
     knowledge_results: list[KnowledgeSearchResult] = field(default_factory=list)
     knowledge_search_attempted: bool = False
     payment_checked: bool = False
@@ -187,13 +188,13 @@ def execute_agent_tool(
             return _json_response({"error": "This tool accepts no arguments"})
         payment = payment_service.get_latest_customer_payment(
             context.db,
-            context.request.customer_id,
+            context.customer_id,
         )
         context.payment_checked = True
         context.payment_status = payment.status if payment is not None else None
         audit_service.record_audit_log(
             context.db,
-            customer_id=context.request.customer_id,
+            customer_id=context.customer_id,
             action="check_payment",
             tool_name=name,
             status="success",
@@ -234,7 +235,7 @@ def execute_agent_tool(
             context.support_result = process_support_request(
                 context.db,
                 SupportRequest(
-                    customer_id=context.request.customer_id,
+                    customer_id=context.customer_id,
                     message=context.request.message,
                 ),
                 knowledge_results=context.knowledge_results,
@@ -270,7 +271,7 @@ def execute_agent_tool(
             try:
                 context.escalation_result = create_human_escalation(
                     context.db,
-                    customer_id=context.request.customer_id,
+                    customer_id=context.customer_id,
                     issue=context.request.message,
                     reason=arguments.reason,
                     ticket_id=arguments.ticket_id,

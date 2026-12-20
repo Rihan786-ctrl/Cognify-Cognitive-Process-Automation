@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -6,6 +7,9 @@ from sqlalchemy.orm import Session
 from app.models import Escalation, Ticket, TicketPriority, TicketStatus
 from app.services import ticket_service
 from app.services.audit_service import record_audit_log
+
+
+logger = logging.getLogger(__name__)
 
 
 class EscalationTicketError(Exception):
@@ -107,6 +111,7 @@ def create_human_escalation(
                 f"for ticket {ticket.id}."
             ),
         )
+        _log_escalation(existing_escalation, action_taken="escalation_reused")
         return EscalationOutcome(
             escalation=existing_escalation,
             ticket=ticket,
@@ -134,11 +139,25 @@ def create_human_escalation(
             f"for ticket {ticket.id}."
         ),
     )
+    _log_escalation(escalation, action_taken="escalation_created")
     return EscalationOutcome(
         escalation=escalation,
         ticket=ticket,
         escalation_created=True,
         ticket_created=ticket_created,
+    )
+
+
+def _log_escalation(escalation: Escalation, *, action_taken: str) -> None:
+    logger.info(
+        "Human support escalation recorded",
+        extra={
+            "action_taken": action_taken,
+            "customer_id": escalation.customer_id,
+            "escalation_id": escalation.escalation_id,
+            "escalation_status": escalation.status,
+            "ticket_id": escalation.ticket_id,
+        },
     )
 
 

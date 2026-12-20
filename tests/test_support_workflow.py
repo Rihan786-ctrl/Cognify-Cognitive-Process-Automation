@@ -1,42 +1,22 @@
 import logging
-from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import create_app
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    application = create_app("sqlite://")
-    with TestClient(application) as test_client:
-        yield test_client
+from app.models import CustomerRole, PaymentStatus
+from tests.helpers import add_payment, register_customer, set_customer_role
 
 
 def create_customer(client: TestClient) -> dict[str, object]:
-    response = client.post(
-        "/api/v1/customers",
-        json={
-            "customer_number": "ISP-SUPPORT-1",
-            "name": "Support Workflow Customer",
-            "email": "support.workflow@example.test",
-        },
+    return register_customer(
+        client,
+        name="Support Workflow Customer",
+        email="support.workflow@example.test",
     )
-    assert response.status_code == 201
-    return response.json()
 
 
 def create_payment(client: TestClient, customer_id: int, status: str) -> None:
-    response = client.post(
-        "/api/v1/payments",
-        json={
-            "customer_id": customer_id,
-            "amount_cents": 99900,
-            "status": status,
-        },
-    )
-    assert response.status_code == 201
+    add_payment(client, customer_id, PaymentStatus(status))
 
 
 def test_paid_billing_connectivity_complaint_creates_high_priority_ticket(
@@ -50,7 +30,6 @@ def test_paid_billing_connectivity_complaint_creates_high_priority_ticket(
     response = client.post(
         "/api/v1/support/process",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my internet bill, but my internet is still disconnected. Please fix this.",
         },
     )
@@ -80,7 +59,6 @@ def test_pending_payment_requires_review_without_creating_ticket(client: TestCli
     response = client.post(
         "/api/v1/support/process",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my internet bill, but my internet is still disconnected.",
         },
     )
@@ -94,12 +72,11 @@ def test_pending_payment_requires_review_without_creating_ticket(client: TestCli
 def test_missing_payment_requires_verification_without_creating_ticket(
     client: TestClient,
 ) -> None:
-    customer = create_customer(client)
+    create_customer(client)
 
     response = client.post(
         "/api/v1/support/process",
         json={
-            "customer_id": customer["id"],
             "message": "My internet bill was paid but my connection is disconnected.",
         },
     )
@@ -112,12 +89,11 @@ def test_missing_payment_requires_verification_without_creating_ticket(
 
 
 def test_general_complaint_creates_medium_priority_ticket(client: TestClient) -> None:
-    customer = create_customer(client)
+    create_customer(client)
 
     response = client.post(
         "/api/v1/support/process",
         json={
-            "customer_id": customer["id"],
             "message": "My router is making unusual noises.",
         },
     )
@@ -139,12 +115,11 @@ def test_repeated_open_complaint_reuses_ticket_until_it_is_resolved(
     message = "My router is making unusual noises."
     first = client.post(
         "/api/v1/support/process",
-        json={"customer_id": customer["id"], "message": message},
+        json={"message": message},
     )
     duplicate = client.post(
         "/api/v1/support/process",
         json={
-            "customer_id": customer["id"],
             "message": " MY ROUTER IS MAKING UNUSUAL NOISES. ",
         },
     )
@@ -156,13 +131,15 @@ def test_repeated_open_complaint_reuses_ticket_until_it_is_resolved(
     assert duplicate.json()["ticket_id"] == first.json()["ticket_id"]
     assert len(client.get(f"/api/v1/customers/{customer['id']}/tickets").json()) == 1
 
+    set_customer_role(client, customer["id"], CustomerRole.AGENT)
     resolved = client.patch(
         f"/api/v1/tickets/{first.json()['ticket_id']}/status",
         json={"status": "resolved"},
     )
+    set_customer_role(client, customer["id"], CustomerRole.CUSTOMER)
     next_request = client.post(
         "/api/v1/support/process",
-        json={"customer_id": customer["id"], "message": message},
+        json={"message": message},
     )
 
     assert resolved.status_code == 200
@@ -172,19 +149,20 @@ def test_repeated_open_complaint_reuses_ticket_until_it_is_resolved(
     assert len(client.get(f"/api/v1/customers/{customer['id']}/tickets").json()) == 2
 
 
-def test_unknown_customer_returns_404_and_invalid_message_returns_422(
+def test_support_requires_authentication_and_validates_message(
     client: TestClient,
 ) -> None:
-    unknown_customer = client.post(
+    unauthenticated = client.post(
         "/api/v1/support/process",
-        json={"customer_id": 999, "message": "My internet is disconnected."},
+        json={"message": "My internet is disconnected."},
     )
+    create_customer(client)
     invalid_message = client.post(
         "/api/v1/support/process",
-        json={"customer_id": 1, "message": "Help"},
+        json={"message": "Help"},
     )
 
-    assert unknown_customer.status_code == 404
+    assert unauthenticated.status_code == 401
     assert invalid_message.status_code == 422
 
 

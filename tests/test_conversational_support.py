@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -8,35 +8,26 @@ from fastapi.testclient import TestClient
 from groq.types.chat import ChatCompletionToolParam
 
 from app.main import create_app
+from app.models import Base, ConversationMessage, CustomerRole, MessageRole, PaymentStatus
 from app.services.llm_service import AgentProtocolError, AgentRunResult
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    application = create_app("sqlite://")
-    with TestClient(application) as test_client:
-        yield test_client
+from tests.helpers import (
+    add_payment,
+    authenticate_as,
+    register_customer,
+    set_customer_role,
+)
 
 
 def create_customer(client: TestClient, suffix: str) -> dict[str, Any]:
-    response = client.post(
-        "/api/v1/customers",
-        json={
-            "customer_number": f"CHAT-{suffix}",
-            "name": f"Chat Customer {suffix}",
-            "email": f"chat.{suffix}@example.test",
-        },
+    return register_customer(
+        client,
+        name=f"Chat Customer {suffix}",
+        email=f"chat.{suffix}@example.test",
     )
-    assert response.status_code == 201
-    return response.json()
 
 
 def create_paid_payment(client: TestClient, customer_id: int) -> None:
-    response = client.post(
-        "/api/v1/payments",
-        json={"customer_id": customer_id, "amount_cents": 8500, "status": "paid"},
-    )
-    assert response.status_code == 201
+    add_payment(client, customer_id, PaymentStatus.PAID)
 
 
 def test_chat_uses_verified_payment_ticket_facts_and_saves_history(
@@ -89,7 +80,7 @@ def test_chat_uses_verified_payment_ticket_facts_and_saves_history(
     message = "I paid my bill yesterday, but my internet is disconnected."
     first = client.post(
         "/api/v1/chat",
-        json={"customer_id": customer["id"], "message": message},
+        json={"message": message},
     )
 
     assert first.status_code == 200
@@ -105,7 +96,6 @@ def test_chat_uses_verified_payment_ticket_facts_and_saves_history(
     follow_up = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "conversation_id": first_result["conversation_id"],
             "message": "Same issue still.",
         },
@@ -172,7 +162,6 @@ def test_agent_tool_arguments_cannot_select_another_customer_or_duplicate_a_tick
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my bill but internet remains disconnected.",
         },
     )
@@ -193,7 +182,8 @@ def test_agent_ticket_tool_still_rejects_unpaid_payment(
         "/api/v1/payments",
         json={"customer_id": customer["id"], "amount_cents": 8500, "status": "pending"},
     )
-    assert payment.status_code == 201
+    assert payment.status_code == 403
+    add_payment(client, customer["id"], PaymentStatus.PENDING)
     payment_tool_result: list[dict[str, Any]] = []
 
     def fake_agent(
@@ -227,7 +217,6 @@ def test_agent_ticket_tool_still_rejects_unpaid_payment(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my bill but internet remains disconnected.",
         },
     )
@@ -246,7 +235,7 @@ def test_agent_can_check_payment_without_requesting_a_ticket(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    customer = create_customer(client, "1010")
+    create_customer(client, "1010")
 
     def fake_agent(
         *,
@@ -277,7 +266,6 @@ def test_agent_can_check_payment_without_requesting_a_ticket(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "Can you check my latest bill payment?",
         },
     )
@@ -294,24 +282,26 @@ def test_chat_rejects_unknown_customer_and_other_customers_conversation(
 ) -> None:
     owner = create_customer(client, "1002")
     other_customer = create_customer(client, "1003")
+    authenticate_as(client, owner)
     conversation = client.post(
         "/api/v1/conversations",
-        json={"customer_id": owner["id"]},
+        json={},
     ).json()
-    unknown_customer = client.post(
-        "/api/v1/chat",
-        json={"customer_id": 999, "message": "My internet is disconnected."},
-    )
+    authenticate_as(client, other_customer)
     wrong_owner = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": other_customer["id"],
             "conversation_id": conversation["id"],
             "message": "My internet is disconnected.",
         },
     )
+    client.headers.pop("Authorization", None)
+    unauthenticated = client.post(
+        "/api/v1/chat",
+        json={"message": "My internet is disconnected."},
+    )
 
-    assert unknown_customer.status_code == 404
+    assert unauthenticated.status_code == 401
     assert wrong_owner.status_code == 404
 
 
@@ -347,27 +337,32 @@ def test_chat_conversation_persists_after_app_restart(
         fake_agent,
     )
 
-    with TestClient(create_app(database_url)) as client:
+    application = create_app(database_url)
+    Base.metadata.create_all(bind=application.state.engine)
+    with TestClient(application) as client:
         customer = create_customer(client, "PERSIST")
         first_message = "I paid my internet bill, but my internet is disconnected."
         first_response = client.post(
             "/api/v1/chat",
-            json={"customer_id": customer["id"], "message": first_message},
+            json={"message": first_message},
         )
         assert first_response.status_code == 200
         first_result = first_response.json()
         conversation_id = first_result["conversation_id"]
-        customer_id = customer["id"]
 
     follow_up_message = (
         "I already restarted my router, but I still have a bill question "
         "and my internet is disconnected."
     )
-    with TestClient(create_app(database_url)) as restarted_client:
+    restarted_application = create_app(database_url)
+    Base.metadata.create_all(bind=restarted_application.state.engine)
+    with TestClient(restarted_application) as restarted_client:
+        restarted_client.headers["Authorization"] = (
+            f"Bearer {customer['access_token']}"
+        )
         follow_up = restarted_client.post(
             "/api/v1/chat",
             json={
-                "customer_id": customer_id,
                 "conversation_id": conversation_id,
                 "message": follow_up_message,
             },
@@ -397,19 +392,20 @@ def test_chat_requires_groq_key_before_creating_ticket_or_conversation(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    customer = create_customer(client, "1004")
+    create_customer(client, "1004")
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my bill but my internet is disconnected.",
         },
     )
 
     assert response.status_code == 503
-    assert response.json()["detail"] == "GROQ_API_KEY is not configured"
+    assert response.json()["detail"] == (
+        "A required service is temporarily unavailable."
+    )
     assert client.get("/api/v1/tickets").json() == []
 
 
@@ -417,7 +413,7 @@ def test_chat_reports_invalid_agent_tool_protocol(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    customer = create_customer(client, "1009")
+    create_customer(client, "1009")
     monkeypatch.setattr(
         "app.workflows.conversational_support_workflow.require_groq_api_key",
         lambda: None,
@@ -435,7 +431,6 @@ def test_chat_reports_invalid_agent_tool_protocol(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "Please help with my internet.",
         },
     )
@@ -484,7 +479,6 @@ def test_chat_omits_generated_unverified_payment_and_follow_up_claims(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "I paid my bill but my internet is disconnected.",
         },
     )
@@ -503,21 +497,25 @@ def test_chat_limits_history_to_the_ten_most_recent_messages(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    customer = create_customer(client, "1006")
+    create_customer(client, "1006")
     conversation = client.post(
         "/api/v1/conversations",
-        json={"customer_id": customer["id"]},
+        json={},
     ).json()
     prior_messages: list[tuple[str, str]] = []
     for index in range(12):
-        role = "customer" if index % 2 == 0 else "assistant"
+        role = MessageRole.CUSTOMER if index % 2 == 0 else MessageRole.ASSISTANT
         content = f"prior message {index}"
-        prior_messages.append((role, content))
-        saved = client.post(
-            f"/api/v1/conversations/{conversation['id']}/messages",
-            json={"role": role, "content": content},
-        )
-        assert saved.status_code == 201
+        prior_messages.append((role.value, content))
+        with client.app.state.session_factory() as session:
+            session.add(
+                ConversationMessage(
+                    conversation_id=conversation["id"],
+                    role=role,
+                    content=content,
+                )
+            )
+            session.commit()
 
     captured_history: list[list[tuple[str, str]]] = []
 
@@ -549,7 +547,6 @@ def test_chat_limits_history_to_the_ten_most_recent_messages(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "conversation_id": conversation["id"],
             "message": "My internet is disconnected.",
         },
@@ -575,7 +572,6 @@ def test_human_escalation_reuses_ticket_and_supports_agent_status_updates(
     ticket_response = client.post(
         "/api/v1/tickets",
         json={
-            "customer_id": customer["id"],
             "subject": "Internet outage",
             "description": "Internet service is still disconnected.",
             "priority": "medium",
@@ -624,7 +620,7 @@ def test_human_escalation_reuses_ticket_and_supports_agent_status_updates(
 
     response = client.post(
         "/api/v1/chat",
-        json={"customer_id": customer["id"], "message": request_message},
+        json={"message": request_message},
     )
 
     assert response.status_code == 200
@@ -638,6 +634,7 @@ def test_human_escalation_reuses_ticket_and_supports_agent_status_updates(
     assert tool_results[1]["created"] is False
     assert tool_results[0]["escalation_id"] == tool_results[1]["escalation_id"]
     assert client.get("/api/v1/tickets").json()[0]["priority"] == "high"
+    set_customer_role(client, customer["id"], CustomerRole.AGENT)
     assert len(client.get("/api/v1/escalations").json()) == 1
 
     escalation_id = result["escalation_id"]
@@ -649,6 +646,7 @@ def test_human_escalation_reuses_ticket_and_supports_agent_status_updates(
         f"/api/v1/escalations/{escalation_id}/status",
         json={"status": "resolved"},
     )
+    set_customer_role(client, customer["id"], CustomerRole.ADMIN)
     logs = client.get("/api/v1/automation-logs").json()
 
     assert assigned.status_code == 200
@@ -676,12 +674,12 @@ def test_human_escalation_rejects_ticket_owned_by_another_customer(
     ticket = client.post(
         "/api/v1/tickets",
         json={
-            "customer_id": other_customer["id"],
             "subject": "Other customer's issue",
             "description": "The other customer's internet is disconnected.",
             "priority": "normal",
         },
     ).json()
+    authenticate_as(client, customer)
     tool_result: list[dict[str, Any]] = []
 
     def fake_agent(
@@ -724,7 +722,6 @@ def test_human_escalation_rejects_ticket_owned_by_another_customer(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "Please connect me with a human.",
         },
     )
@@ -732,13 +729,17 @@ def test_human_escalation_rejects_ticket_owned_by_another_customer(
     assert response.status_code == 200
     assert tool_result == [{"error": "Ticket not found for this customer"}]
     assert response.json()["action_taken"] is None
-    assert client.get("/api/v1/escalations").json() == []
+    assert client.get("/api/v1/escalations").status_code == 403
+    assert client.get(f"/api/v1/tickets/{ticket['id']}").status_code == 404
+    authenticate_as(client, other_customer)
     assert client.get(f"/api/v1/tickets/{ticket['id']}").json()["priority"] == "normal"
 
 
 def test_escalation_status_requires_assignee_and_reports_missing_records(
     client: TestClient,
 ) -> None:
+    customer = create_customer(client, "ESCALATE-STATUS")
+    set_customer_role(client, customer["id"], CustomerRole.AGENT)
     missing_assignee = client.patch(
         "/api/v1/escalations/1/status",
         json={"status": "assigned"},
@@ -765,7 +766,6 @@ def test_human_escalation_does_not_attach_an_unrelated_open_ticket(
     unrelated_ticket = client.post(
         "/api/v1/tickets",
         json={
-            "customer_id": customer["id"],
             "subject": "Router noise",
             "description": "My router is making unusual noises.",
             "priority": "medium",
@@ -806,7 +806,7 @@ def test_human_escalation_does_not_attach_an_unrelated_open_ticket(
 
     response = client.post(
         "/api/v1/chat",
-        json={"customer_id": customer["id"], "message": request_message},
+        json={"message": request_message},
     )
     tickets = client.get(f"/api/v1/customers/{customer['id']}/tickets").json()
 
@@ -824,11 +824,10 @@ def test_human_escalation_preserves_urgent_ticket_priority(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    customer = create_customer(client, "ESCALATE-URGENT")
+    create_customer(client, "ESCALATE-URGENT")
     ticket = client.post(
         "/api/v1/tickets",
         json={
-            "customer_id": customer["id"],
             "subject": "Critical outage",
             "description": "A critical service outage is affecting this customer.",
             "priority": "urgent",
@@ -871,7 +870,6 @@ def test_human_escalation_preserves_urgent_ticket_priority(
     response = client.post(
         "/api/v1/chat",
         json={
-            "customer_id": customer["id"],
             "message": "Please escalate this to a human.",
         },
     )

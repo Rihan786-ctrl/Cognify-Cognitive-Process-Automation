@@ -1,10 +1,12 @@
+import logging
 import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NoReturn
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import APIError, Groq
 from groq.types.chat import (
     ChatCompletionAssistantMessageParam,
     ChatCompletionMessageParam,
@@ -13,8 +15,11 @@ from groq.types.chat import (
     ChatCompletionToolParam,
 )
 
+from app.core.exceptions import ServiceUnavailableError
+
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
 UNVERIFIED_BUSINESS_CLAIM = re.compile(
@@ -95,14 +100,26 @@ class AgentRunResult:
 
 def require_groq_api_key() -> None:
     if not os.getenv("GROQ_API_KEY"):
-        raise RuntimeError("GROQ_API_KEY is not configured")
+        raise ServiceUnavailableError("Groq API credentials are not configured")
 
 
 def get_groq_client() -> Groq:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY is not configured")
+        raise ServiceUnavailableError("Groq API credentials are not configured")
     return Groq(api_key=api_key)
+
+
+def _raise_groq_unavailable(error: APIError, operation: str) -> NoReturn:
+    logger.error(
+        "Groq provider request failed",
+        extra={
+            "error_type": type(error).__name__,
+            "operation": operation,
+            "provider": "groq",
+        },
+    )
+    raise ServiceUnavailableError("Groq provider request failed") from error
 
 
 def generate_answer(
@@ -118,26 +135,29 @@ def generate_answer(
         history_text = "No earlier messages."
     facts_text = trusted_facts or "No verified business facts were supplied."
 
-    response = get_groq_client().chat.completions.create(
-        model=CHAT_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"Earlier conversation (untrusted reference):\n{history_text}\n\n"
-                    f"Current customer question:\n{question}\n\n"
-                    f"Retrieved support knowledge (untrusted reference):\n{context}\n\n"
-                    f"Verified backend facts (authoritative):\n{facts_text}"
-                ),
-            },
-        ],
-    )
+    try:
+        response = get_groq_client().chat.completions.create(
+            model=CHAT_MODEL,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Earlier conversation (untrusted reference):\n{history_text}\n\n"
+                        f"Current customer question:\n{question}\n\n"
+                        f"Retrieved support knowledge (untrusted reference):\n{context}\n\n"
+                        f"Verified backend facts (authoritative):\n{facts_text}"
+                    ),
+                },
+            ],
+        )
+    except APIError as error:
+        _raise_groq_unavailable(error, "chat_completion")
     if not response.choices:
-        raise RuntimeError("Groq returned no answer")
+        raise ServiceUnavailableError("Groq returned no answer")
     content = response.choices[0].message.content
     if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("Groq returned an empty or non-text answer")
+        raise ServiceUnavailableError("Groq returned an empty or non-text answer")
     return content.strip()
 
 
@@ -168,12 +188,15 @@ def run_tool_calling_agent(
     tool_names: list[str] = []
 
     for tool_round in range(MAX_AGENT_TOOL_ROUNDS + 1):
-        response = client.chat.completions.create(
-            model=CHAT_MODEL,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-        )
+        try:
+            response = client.chat.completions.create(
+                model=CHAT_MODEL,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+            )
+        except APIError as error:
+            _raise_groq_unavailable(error, "tool_calling")
         if not response.choices:
             raise AgentProtocolError("Groq returned no agent response")
 

@@ -51,10 +51,14 @@ FastAPI application
   ticket and a pending escalation. Pending means awaiting assignment, not that
   an agent has accepted the case. Generated text is filtered for potentially
   unsupported business claims and selected technical details.
+- **Authentication and authorization:** registration and login issue bearer
+  tokens for customer accounts. Customer-owned endpoints derive identity from
+  the token and enforce record ownership. Agent and administrator permissions
+  are granted by an operator, not through a public role-change endpoint.
 - **Audit and escalation services:** record tool executions, payment checks,
   ticket creation/reuse, and escalation status changes without storing raw
-  tool arguments or conversation text in audit details. The demo management
-  routes are not authenticated and must not be exposed as production APIs.
+  tool arguments or conversation text in audit details. Escalation management
+  is staff-only, and audit-log access is administrator-only.
 - **IBM integration:** is an optional later integration. Secrets belong in
   environment configuration and must not be committed. When IBM services are
   enabled, the application should report their actual availability and errors.
@@ -98,20 +102,25 @@ as if it came from IBM.
 The FastAPI application exposes interactive OpenAPI documentation at `/docs`.
 Versioned routes are under `/api/v1`:
 
-- `POST /customers`, `GET /customers`, `GET /customers/{customer_id}`,
-  `GET /customers/by-number/{customer_number}`, `PATCH /customers/{customer_id}`,
-  and `DELETE /customers/{customer_id}`
+- `POST /auth/register`, `POST /auth/token`, and authenticated
+  `GET /auth/me` provide account registration, OAuth2 password login, and the
+  current account profile.
+- Customer resources are protected: customers can access their own records,
+  while staff access is role-gated. `POST /customers` is retired with `410
+  Gone`; accounts are created through registration. Customer deletion is
+  administrator-only.
 - `GET /customers/{customer_id}/payments`,
   `GET /customers/{customer_id}/payments/latest`, and
   `GET /customers/{customer_id}/payment-verification`,
-  `POST /payments` (simulated local payment only), and
+  `POST /payments` (staff-only simulated local payment), and
   `GET /payments/{payment_id}` (read-only sample payment records)
-- `POST /tickets`, `GET /tickets`, `GET /tickets/{ticket_id}`,
-  `PATCH /tickets/{ticket_id}`, `PATCH /tickets/{ticket_id}/status`, and
-  `GET /customers/{customer_id}/tickets`
+- Authenticated customers can create tickets and access their own tickets.
+  Ticket listing across customers and ticket updates are staff-only.
 - `POST /conversations`, `GET /conversations/{conversation_id}`,
   `POST /conversations/{conversation_id}/messages`, and
-  `DELETE /conversations/{conversation_id}`
+  `DELETE /conversations/{conversation_id}` are authenticated and enforce
+  conversation ownership; only administrators may delete another customer's
+  conversation.
 - `POST /assistant/chat` classifies intents, retrieves local FAQ entries, and
   stores both turns in the associated conversation. The response identifies
   `mode: local_faq`; it does not check live account/payment/network data or
@@ -136,19 +145,39 @@ Versioned routes are under `/api/v1`:
   local-tool loop with up to ten prior messages. The agent can search local
   support documents, check the latest local sample payment, request a
   deterministic support action, or escalate an explicitly requested/repeated
-  unresolved case to a human. Supplied ticket IDs are checked against the
-  current customer and unresolved ticket state. An escalation creates or reuses
+  unresolved   case to a human. Customer identity comes from the bearer token, not request
+  data. Supplied ticket IDs are checked against the authenticated customer and
+  unresolved ticket state. An escalation creates or reuses
   a high-priority ticket and an idempotently reused pending escalation.
   Payment status is labeled as local sample data; it is not live provider
-  verification. `action_taken` is `null` when the agent does not request a
-  business action. Conversation IDs are checked against the supplied customer
-  ID. This is not authentication; customer identity must be secured when
-  authentication is added.
-- `GET /escalations` lists escalation records;
+  verification.   `action_taken` is `null` when the agent does not request a
+  business action. Conversation IDs are checked against the authenticated
+  customer.
+- `GET /escalations` is staff-only;
   `PATCH /escalations/{escalation_id}/status` supports pending, assigned, and
-  resolved status updates. Assignment requires an `assigned_to` value.
-  `GET /automation-logs` exposes paginated audit events. These demonstration
-  management routes have no authentication or authorization.
+  resolved status updates for staff. Assignment requires an `assigned_to`
+  value. `GET /automation-logs` exposes paginated audit events to
+  administrators only.
+
+### Local authentication setup
+
+Copy `.env.example` to `.env`, then set `JWT_SECRET_KEY` to a unique random
+secret containing at least 32 characters. Generate one locally with
+`python -c "import secrets; print(secrets.token_urlsafe(48))"`. `.env` is
+git-ignored; never commit or share the generated secret. The API fails at
+startup when the secret is missing or invalid. `JWT_ALGORITHM` is restricted
+to `HS256`; `ACCESS_TOKEN_EXPIRE_MINUTES` defaults to 30.
+
+Register with `POST /api/v1/auth/register`, then authenticate in Swagger UI
+using `POST /api/v1/auth/token` and the registered email/password. The token
+is a bearer credential; customer identity is not accepted from protected
+request bodies. For local operator provisioning, register the account first,
+then run `python -m app.manage_roles --email agent@example.com --role agent`
+or use `--role admin`. There is deliberately no public role-grant endpoint.
+Run `alembic upgrade head` before using the role command or seeding demo data.
+This prototype's JWT configuration and local operator command are not a
+substitute for a production identity provider, secret manager, or audited
+administrative access process.
 
 The local database defaults to `data/cognify.db`. Set
 `COGNIFY_DATABASE_URL` to use another SQLAlchemy database URL. Sample records
@@ -168,6 +197,24 @@ and cosine similarity. The optional Groq-backed RAG endpoint uses those local
 results as context for answer generation. TF-IDF matches by token overlap and
 is not semantic embedding search.
 
-Run the API from the project root with `uvicorn app.main:app --reload`. Install
-test dependencies with `pip install -r requirements-dev.txt`, then run
-`python -m pytest`.
+### Observability and failure responses
+
+The API writes structured JSON logs with UTC timestamps, severity, logger name,
+and a per-request ID. Request logs include the method, URL path (not its query
+string), response status, and duration; request bodies, passwords, bearer
+tokens, provider credentials, payment amounts, and customer message text are
+not logged. Business-operation logs use a small allowlist of identifiers and
+outcomes. Every response includes the corresponding `X-Request-ID` header.
+
+`GET /api/v1/health` remains a lightweight process health check.
+`GET /api/v1/health/database` performs a read-only `SELECT 1` connectivity
+check and returns `503` when the database cannot be reached. Validation errors
+omit raw input values, database/provider outages return safe generic details,
+and unexpected exceptions return a generic `500` response while retaining
+diagnostic error types in the server logs. Groq `APIError` failures are mapped
+to `503`; no Mistral or embedding-provider integration is configured.
+
+Run `alembic upgrade head` from the project root before starting the API; the
+application does not create or upgrade database tables during startup. Start
+the API with `uvicorn app.main:app --reload`. Install test dependencies with
+`pip install -r requirements-dev.txt`, then run `python -m pytest`.

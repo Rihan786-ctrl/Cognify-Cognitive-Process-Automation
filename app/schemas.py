@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
     MessageRole,
@@ -23,6 +23,8 @@ class CustomerCreate(BaseModel):
 
 
 class CustomerUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     customer_number: str | None = Field(
         default=None,
         min_length=3,
@@ -54,6 +56,42 @@ class CustomerRead(BaseModel):
     name: str
     email: str
     created_at: datetime
+
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=2, max_length=100)
+    email: str = Field(
+        min_length=3,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("name", "email", mode="before")
+    @classmethod
+    def strip_identity_fields(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+
+class RegisterResponse(BaseModel):
+    customer_id: int
+    name: str
+    email: str
+    message: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+
+
+class AuthProfile(BaseModel):
+    customer_id: int
+    name: str
+    email: str
 
 
 class PaymentRead(BaseModel):
@@ -88,10 +126,10 @@ class PaymentVerificationRead(BaseModel):
 
 
 class TicketCreate(BaseModel):
-    customer_id: int = Field(gt=0)
     subject: str = Field(min_length=3, max_length=160)
     description: str = Field(min_length=1, max_length=5000)
     priority: TicketPriority = TicketPriority.NORMAL
+    model_config = ConfigDict(extra="forbid")
 
 
 class TicketUpdate(BaseModel):
@@ -116,6 +154,11 @@ class TicketStatusUpdate(BaseModel):
 class SupportRequest(BaseModel):
     customer_id: int = Field(gt=0)
     message: str = Field(min_length=5, max_length=2000)
+
+
+class SupportMessageRequest(BaseModel):
+    message: str = Field(min_length=5, max_length=2000)
+    model_config = ConfigDict(extra="forbid")
 
 
 class SupportResponse(BaseModel):
@@ -162,9 +205,9 @@ class RAGResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    customer_id: int = Field(gt=0)
     message: str = Field(min_length=2, max_length=2000)
     conversation_id: str | None = Field(default=None, min_length=36, max_length=36)
+    model_config = ConfigDict(extra="forbid")
 
 
 class ChatResponse(BaseModel):
@@ -200,13 +243,9 @@ class TicketRead(BaseModel):
     updated_at: datetime
 
 
-class ConversationCreate(BaseModel):
-    customer_id: int = Field(gt=0)
-
-
 class ConversationMessageCreate(BaseModel):
-    role: MessageRole
     content: str = Field(min_length=1, max_length=10000)
+    model_config = ConfigDict(extra="forbid")
 
 
 class ConversationMessageRead(BaseModel):
@@ -269,15 +308,9 @@ class AutomationLogRead(BaseModel):
 
 
 class AssistantChatRequest(BaseModel):
-    customer_id: int | None = Field(default=None, gt=0)
     conversation_id: str | None = Field(default=None, min_length=36, max_length=36)
     message: str = Field(min_length=1, max_length=10000)
-
-    @model_validator(mode="after")
-    def require_customer_or_conversation(self) -> "AssistantChatRequest":
-        if self.customer_id is None and self.conversation_id is None:
-            raise ValueError("Provide a customer_id or conversation_id")
-        return self
+    model_config = ConfigDict(extra="forbid")
 
 
 class KnowledgeSourceRead(BaseModel):

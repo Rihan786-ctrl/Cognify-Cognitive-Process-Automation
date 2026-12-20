@@ -2,16 +2,18 @@ import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from groq import APIError
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ServiceUnavailableError
 from app.database import get_db
 from app.models import (
     Conversation,
     ConversationMessage,
     Customer,
+    CustomerCredential,
+    CustomerRole,
     Escalation,
     MessageRole,
     Payment,
@@ -25,10 +27,8 @@ from app.schemas import (
     AutomationLogRead,
     ChatRequest,
     ChatResponse,
-    ConversationCreate,
     ConversationMessageCreate,
     ConversationRead,
-    CustomerCreate,
     CustomerRead,
     CustomerUpdate,
     EscalationRead,
@@ -41,11 +41,18 @@ from app.schemas import (
     RAGRequest,
     RAGResponse,
     SupportRequest,
+    SupportMessageRequest,
     SupportResponse,
     TicketCreate,
     TicketRead,
     TicketStatusUpdate,
     TicketUpdate,
+)
+from app.core.dependencies import (
+    get_current_admin,
+    get_current_customer,
+    get_current_customer_user,
+    get_current_staff,
 )
 from app.services.assistant import LocalAssistant
 from app.services import audit_service, escalation_service, payment_service, ticket_service
@@ -64,9 +71,67 @@ assistant = LocalAssistant()
 logger = logging.getLogger(__name__)
 
 
+def _role_for_customer(db: Session, customer_id: int) -> CustomerRole | None:
+    return db.scalar(
+        select(CustomerCredential.role).where(
+            CustomerCredential.customer_id == customer_id
+        )
+    )
+
+
+def _ensure_customer_access(
+    db: Session,
+    current_customer: Customer,
+    resource_customer_id: int,
+) -> None:
+    if resource_customer_id == current_customer.id:
+        return
+    if _role_for_customer(db, current_customer.id) in {
+        CustomerRole.AGENT,
+        CustomerRole.ADMIN,
+    }:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Resource not found",
+    )
+
+
+def _ensure_customer_owner_or_admin(
+    db: Session,
+    current_customer: Customer,
+    resource_customer_id: int,
+) -> None:
+    if resource_customer_id == current_customer.id:
+        return
+    if _role_for_customer(db, current_customer.id) == CustomerRole.ADMIN:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Resource not found",
+    )
+
+
 @router.get("/health", tags=["health"])
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.get("/health/database", tags=["health"])
+def database_health_check(
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError as error:
+        logger.error(
+            "Database health check failed",
+            extra={"database": "unavailable", "error_type": type(error).__name__},
+        )
+        raise ServiceUnavailableError("Database health check failed") from error
+
+    logger.info("Database health check passed", extra={"database": "connected"})
+    return {"status": "healthy", "database": "connected"}
 
 
 @router.post(
@@ -82,47 +147,35 @@ def search_knowledge(request: KnowledgeSearchRequest) -> list[KnowledgeResult]:
 def ask_rag_question(request: RAGRequest) -> RAGResponse:
     try:
         return ask_knowledge_base(question=request.question, top_k=request.top_k)
-    except APIError as error:
-        logger.error("Groq RAG request failed: %s", type(error).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The Groq provider request failed",
-        ) from error
-    except (RuntimeError, FileNotFoundError) as error:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(error),
-        ) from error
+    except FileNotFoundError as error:
+        logger.error(
+            "RAG knowledge base is unavailable",
+            extra={"error_type": type(error).__name__},
+        )
+        raise ServiceUnavailableError("Knowledge base is unavailable") from error
 
 
 @router.post("/chat", response_model=ChatResponse, tags=["Conversational Support"])
 def chat_with_support(
     request: ChatRequest,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
 ) -> ChatResponse:
     try:
-        return process_chat(db, request)
+        return process_chat(db, request, customer_id=current_customer.id)
     except (CustomerNotFoundError, ConversationNotFoundError) as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(error),
         ) from error
     except AgentProtocolError as error:
-        logger.error("Groq agent returned an invalid tool-calling response")
+        logger.error(
+            "Groq agent returned an invalid tool-calling response",
+            extra={"error_type": type(error).__name__, "provider": "groq"},
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The Groq agent returned an invalid response",
-        ) from error
-    except APIError as error:
-        logger.error("Groq conversational support failed: %s", type(error).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="The Groq provider request failed",
-        ) from error
-    except RuntimeError as error:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(error),
         ) from error
 
 
@@ -132,11 +185,18 @@ def chat_with_support(
     tags=["support"],
 )
 def process_customer_support(
-    request: SupportRequest,
+    request: SupportMessageRequest,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
 ) -> SupportResponse:
     try:
-        return process_support_request(db, request)
+        return process_support_request(
+            db,
+            SupportRequest(
+                customer_id=current_customer.id,
+                message=request.message,
+            ),
+        )
     except CustomerNotFoundError as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -148,22 +208,17 @@ def process_customer_support(
 def chat_with_assistant(
     payload: AssistantChatRequest,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
 ) -> AssistantChatResponse:
     conversation: Conversation | None = None
-    customer_id = payload.customer_id
+    customer_id = current_customer.id
     if payload.conversation_id is not None:
         conversation = db.get(Conversation, payload.conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
-        if customer_id is not None and conversation.customer_id != customer_id:
+        if conversation is None or conversation.customer_id != customer_id:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Conversation does not belong to this customer",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation not found",
             )
-        customer_id = conversation.customer_id
-
-    if customer_id is None or db.get(Customer, customer_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
 
     if conversation is None:
         conversation = Conversation(customer_id=customer_id)
@@ -204,37 +259,45 @@ def chat_with_assistant(
     )
 
 
-@router.post("/customers", response_model=CustomerRead, status_code=status.HTTP_201_CREATED, tags=["customers"])
-def create_customer(payload: CustomerCreate, db: Session = Depends(get_db)) -> Customer:
-    customer = Customer(**payload.model_dump())
-    db.add(customer)
-    try:
-        db.commit()
-    except IntegrityError as error:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A customer with this number or email already exists",
-        ) from error
-    db.refresh(customer)
-    return customer
+@router.post(
+    "/customers",
+    tags=["customers"],
+    deprecated=True,
+    status_code=status.HTTP_410_GONE,
+)
+def create_customer() -> None:
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Public customer creation is disabled; use /auth/register.",
+    )
 
 
 @router.get("/customers", response_model=list[CustomerRead], tags=["customers"])
 def list_customers(
+    current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
 ) -> list[Customer]:
-    statement = select(Customer).order_by(Customer.id).offset(offset).limit(limit)
-    return list(db.scalars(statement).all())
+    if _role_for_customer(db, current_customer.id) in {
+        CustomerRole.AGENT,
+        CustomerRole.ADMIN,
+    }:
+        statement = select(Customer).order_by(Customer.id).offset(offset).limit(limit)
+        return list(db.scalars(statement).all())
+    return [current_customer][offset : offset + limit]
 
 
 @router.get("/customers/{customer_id}", response_model=CustomerRead, tags=["customers"])
-def get_customer(customer_id: int, db: Session = Depends(get_db)) -> Customer:
+def get_customer(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Customer:
     customer = db.get(Customer, customer_id)
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer.id)
     return customer
 
 
@@ -243,10 +306,12 @@ def update_customer(
     customer_id: int,
     payload: CustomerUpdate,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
 ) -> Customer:
     customer = db.get(Customer, customer_id)
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer.id)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(customer, field, value)
     try:
@@ -262,7 +327,11 @@ def update_customer(
 
 
 @router.delete("/customers/{customer_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["customers"])
-def delete_customer(customer_id: int, db: Session = Depends(get_db)) -> Response:
+def delete_customer(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_admin),
+) -> Response:
     customer = db.get(Customer, customer_id)
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
@@ -283,10 +352,15 @@ def delete_customer(customer_id: int, db: Session = Depends(get_db)) -> Response
 
 
 @router.get("/customers/by-number/{customer_number}", response_model=CustomerRead, tags=["customers"])
-def get_customer_by_number(customer_number: str, db: Session = Depends(get_db)) -> Customer:
+def get_customer_by_number(
+    customer_number: str,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Customer:
     customer = db.scalar(select(Customer).where(Customer.customer_number == customer_number))
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer.id)
     return customer
 
 
@@ -295,9 +369,14 @@ def get_customer_by_number(customer_number: str, db: Session = Depends(get_db)) 
     response_model=list[PaymentRead],
     tags=["payments"],
 )
-def list_customer_payments(customer_id: int, db: Session = Depends(get_db)) -> list[Payment]:
+def list_customer_payments(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> list[Payment]:
     if db.get(Customer, customer_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer_id)
     return payment_service.list_customer_payments(db, customer_id)
 
 
@@ -311,7 +390,11 @@ def list_customer_payments(customer_id: int, db: Session = Depends(get_db)) -> l
         "charge a payment method or contact a payment provider."
     ),
 )
-def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)) -> Payment:
+def create_payment(
+    payload: PaymentCreate,
+    db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_staff),
+) -> Payment:
     if not payment_service.customer_exists(db, payload.customer_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
     return payment_service.create_payment(
@@ -328,9 +411,14 @@ def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)) -> Pay
     response_model=PaymentRead,
     tags=["payments"],
 )
-def get_latest_customer_payment(customer_id: int, db: Session = Depends(get_db)) -> Payment:
+def get_latest_customer_payment(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Payment:
     if db.get(Customer, customer_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer_id)
     payment = payment_service.get_latest_customer_payment(db, customer_id)
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No payment found")
@@ -345,12 +433,22 @@ def get_latest_customer_payment(customer_id: int, db: Session = Depends(get_db))
 def verify_customer_payment(
     customer_id: int,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
 ) -> PaymentVerificationRead:
     if db.get(Customer, customer_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer_id)
     payment = payment_service.get_latest_customer_payment(db, customer_id)
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No payment found")
+    logger.info(
+        "Customer payment status verified",
+        extra={
+            "action_taken": "payment_verified",
+            "customer_id": customer_id,
+            "payment_status": payment.status.value,
+        },
+    )
     return PaymentVerificationRead(
         customer_id=customer_id,
         payment_id=payment.id,
@@ -363,10 +461,15 @@ def verify_customer_payment(
 
 
 @router.get("/payments/{payment_id}", response_model=PaymentRead, tags=["payments"])
-def get_payment(payment_id: int, db: Session = Depends(get_db)) -> Payment:
+def get_payment(
+    payment_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Payment:
     payment = payment_service.get_payment_by_id(db, payment_id)
     if payment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
+    _ensure_customer_access(db, current_customer, payment.customer_id)
     return payment
 
 
@@ -376,12 +479,14 @@ def get_payment(payment_id: int, db: Session = Depends(get_db)) -> Payment:
     status_code=status.HTTP_201_CREATED,
     tags=["tickets"],
 )
-def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> Ticket:
-    if not ticket_service.customer_exists(db, payload.customer_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+def create_ticket(
+    payload: TicketCreate,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
+) -> Ticket:
     return ticket_service.create_ticket(
         db,
-        customer_id=payload.customer_id,
+        customer_id=current_customer.id,
         subject=payload.subject,
         description=payload.description,
         priority=payload.priority,
@@ -390,18 +495,30 @@ def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> Ticke
 
 @router.get("/tickets", response_model=list[TicketRead], tags=["tickets"])
 def list_tickets(
+    current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
 ) -> list[Ticket]:
-    return ticket_service.list_tickets(db, offset=offset, limit=limit)
+    if _role_for_customer(db, current_customer.id) in {
+        CustomerRole.AGENT,
+        CustomerRole.ADMIN,
+    }:
+        return ticket_service.list_tickets(db, offset=offset, limit=limit)
+    tickets = ticket_service.list_customer_tickets(db, current_customer.id)
+    return tickets[offset : offset + limit]
 
 
 @router.get("/tickets/{ticket_id}", response_model=TicketRead, tags=["tickets"])
-def get_ticket(ticket_id: str, db: Session = Depends(get_db)) -> Ticket:
+def get_ticket(
+    ticket_id: str,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Ticket:
     ticket = ticket_service.get_ticket_by_id(db, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
+    _ensure_customer_access(db, current_customer, ticket.customer_id)
     return ticket
 
 
@@ -410,14 +527,24 @@ def get_ticket(ticket_id: str, db: Session = Depends(get_db)) -> Ticket:
     response_model=list[TicketRead],
     tags=["tickets"],
 )
-def list_customer_tickets(customer_id: int, db: Session = Depends(get_db)) -> list[Ticket]:
+def list_customer_tickets(
+    customer_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> list[Ticket]:
     if not ticket_service.customer_exists(db, customer_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
+    _ensure_customer_access(db, current_customer, customer_id)
     return ticket_service.list_customer_tickets(db, customer_id)
 
 
 @router.patch("/tickets/{ticket_id}", response_model=TicketRead, tags=["tickets"])
-def update_ticket(ticket_id: str, payload: TicketUpdate, db: Session = Depends(get_db)) -> Ticket:
+def update_ticket(
+    ticket_id: str,
+    payload: TicketUpdate,
+    db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_staff),
+) -> Ticket:
     ticket = ticket_service.get_ticket_by_id(db, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found")
@@ -437,6 +564,7 @@ def update_ticket_status(
     ticket_id: str,
     payload: TicketStatusUpdate,
     db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_staff),
 ) -> Ticket:
     ticket = ticket_service.get_ticket_by_id(db, ticket_id)
     if ticket is None:
@@ -451,6 +579,7 @@ def update_ticket_status(
 )
 def list_escalations(
     db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_staff),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
 ) -> list[Escalation]:
@@ -466,6 +595,7 @@ def update_escalation_status(
     escalation_id: int,
     payload: EscalationStatusUpdate,
     db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_staff),
 ) -> Escalation:
     escalation = escalation_service.update_escalation_status(
         db,
@@ -488,6 +618,7 @@ def update_escalation_status(
 )
 def list_automation_logs(
     db: Session = Depends(get_db),
+    _: Customer = Depends(get_current_admin),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
 ) -> list[AutomationLog]:
@@ -500,10 +631,11 @@ def list_automation_logs(
     status_code=status.HTTP_201_CREATED,
     tags=["conversations"],
 )
-def create_conversation(payload: ConversationCreate, db: Session = Depends(get_db)) -> Conversation:
-    if db.get(Customer, payload.customer_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
-    conversation = Conversation(customer_id=payload.customer_id)
+def create_conversation(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
+) -> Conversation:
+    conversation = Conversation(customer_id=current_customer.id)
     db.add(conversation)
     db.commit()
     db.refresh(conversation)
@@ -515,10 +647,15 @@ def create_conversation(payload: ConversationCreate, db: Session = Depends(get_d
     response_model=ConversationRead,
     tags=["conversations"],
 )
-def get_conversation(conversation_id: str, db: Session = Depends(get_db)) -> Conversation:
+def get_conversation(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Conversation:
     conversation = db.get(Conversation, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+    _ensure_customer_access(db, current_customer, conversation.customer_id)
     return conversation
 
 
@@ -532,21 +669,32 @@ def add_conversation_message(
     conversation_id: str,
     payload: ConversationMessageCreate,
     db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
 ) -> Conversation:
     conversation = db.get(Conversation, conversation_id)
-    if conversation is None:
+    if conversation is None or conversation.customer_id != current_customer.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
-    conversation.messages.append(ConversationMessage(**payload.model_dump()))
+    conversation.messages.append(
+        ConversationMessage(
+            role=MessageRole.CUSTOMER,
+            content=payload.content,
+        )
+    )
     db.commit()
     db.refresh(conversation)
     return conversation
 
 
 @router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["conversations"])
-def delete_conversation(conversation_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_conversation(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> Response:
     conversation = db.get(Conversation, conversation_id)
     if conversation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+    _ensure_customer_owner_or_admin(db, current_customer, conversation.customer_id)
     db.delete(conversation)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

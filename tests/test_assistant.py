@@ -1,37 +1,21 @@
-from collections.abc import Iterator
-
-import pytest
 from fastapi.testclient import TestClient
 
-from app.main import create_app
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    application = create_app("sqlite://")
-    with TestClient(application) as test_client:
-        yield test_client
+from tests.helpers import authenticate_as, register_customer
 
 
 def create_customer(client: TestClient) -> dict[str, object]:
-    response = client.post(
-        "/api/v1/customers",
-        json={
-            "customer_number": "ISP-2001",
-            "name": "Jamie Rivera",
-            "email": "jamie.rivera@example.test",
-        },
+    return register_customer(
+        client,
+        name="Jamie Rivera",
+        email="jamie.rivera@example.test",
     )
-    assert response.status_code == 201
-    return response.json()
 
 
 def test_chat_detects_multiple_intents_and_returns_local_sources(client: TestClient) -> None:
-    customer = create_customer(client)
+    create_customer(client)
     response = client.post(
         "/api/v1/assistant/chat",
         json={
-            "customer_id": customer["id"],
             "message": "My internet is disconnected and I already paid my bill.",
         },
     )
@@ -49,10 +33,10 @@ def test_chat_detects_multiple_intents_and_returns_local_sources(client: TestCli
 
 
 def test_follow_up_uses_context_and_persists_assistant_turns(client: TestClient) -> None:
-    customer = create_customer(client)
+    create_customer(client)
     first = client.post(
         "/api/v1/assistant/chat",
-        json={"customer_id": customer["id"], "message": "My internet is disconnected."},
+        json={"message": "My internet is disconnected."},
     ).json()
     follow_up = client.post(
         "/api/v1/assistant/chat",
@@ -69,43 +53,41 @@ def test_follow_up_uses_context_and_persists_assistant_turns(client: TestClient)
 
 def test_chat_rejects_customer_mismatch_and_missing_customer(client: TestClient) -> None:
     first_customer = create_customer(client)
-    second_customer_response = client.post(
-        "/api/v1/customers",
-        json={
-            "customer_number": "ISP-2002",
-            "name": "Taylor Lee",
-            "email": "taylor.lee@example.test",
-        },
+    second_customer = register_customer(
+        client,
+        name="Taylor Lee",
+        email="taylor.lee@example.test",
     )
-    second_customer = second_customer_response.json()
+    authenticate_as(client, first_customer)
     conversation = client.post(
         "/api/v1/conversations",
-        json={"customer_id": first_customer["id"]},
+        json={},
     ).json()
+    authenticate_as(client, second_customer)
     mismatch = client.post(
         "/api/v1/assistant/chat",
         json={
-            "customer_id": second_customer["id"],
             "conversation_id": conversation["id"],
             "message": "I cannot sign in.",
         },
     )
-    unknown_customer = client.post(
+    client.headers.pop("Authorization", None)
+    unauthenticated = client.post(
         "/api/v1/assistant/chat",
-        json={"customer_id": 999, "message": "I cannot sign in."},
+        json={"message": "I cannot sign in."},
     )
 
-    assert mismatch.status_code == 409
-    assert unknown_customer.status_code == 404
+    assert mismatch.status_code == 404
+    assert unauthenticated.status_code == 401
 
 
 def test_unmatched_question_gets_clarification_instead_of_invented_answer(
     client: TestClient,
 ) -> None:
-    customer = create_customer(client)
+    create_customer(client)
     response = client.post(
         "/api/v1/assistant/chat",
-        json={"customer_id": customer["id"], "message": "Can you recommend a movie?"},
+        json={"message": "Can you recommend a movie?"},
     )
 
     assert response.status_code == 200
