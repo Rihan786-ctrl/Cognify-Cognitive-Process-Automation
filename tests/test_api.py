@@ -150,6 +150,78 @@ def test_payment_lookup_and_missing_payment(client: TestClient) -> None:
     assert missing.status_code == 404
 
 
+def test_conversation_history_is_paginated_and_customer_scoped(
+    client: TestClient,
+) -> None:
+    first_customer = create_customer(client)
+    first_conversation = client.post("/api/v1/conversations")
+    assert first_conversation.status_code == 201
+    first_conversation_id = first_conversation.json()["id"]
+    first_message = client.post(
+        f"/api/v1/conversations/{first_conversation_id}/messages",
+        json={"content": "My connection is down."},
+    )
+    assert first_message.status_code == 201
+
+    second_customer = register_test_customer(
+        client,
+        name="Taylor Lee",
+        email="taylor.conversations@example.test",
+    )
+    second_conversation = client.post("/api/v1/conversations")
+    assert second_conversation.status_code == 201
+    second_conversation_id = second_conversation.json()["id"]
+
+    authenticate_as(client, first_customer)
+    first_history = client.get("/api/v1/conversations", params={"limit": 1})
+    assert first_history.status_code == 200
+    assert [item["id"] for item in first_history.json()] == [
+        first_conversation_id
+    ]
+    assert first_history.json()[0]["messages"][0]["content"] == (
+        "My connection is down."
+    )
+
+    authenticate_as(client, second_customer)
+    second_history = client.get("/api/v1/conversations")
+    assert [item["id"] for item in second_history.json()] == [
+        second_conversation_id
+    ]
+
+
+def test_current_customer_ticket_route_does_not_expose_staff_ticket_list(
+    client: TestClient,
+) -> None:
+    ticket_owner = create_customer(client)
+    ticket_response = client.post(
+        "/api/v1/tickets",
+        json={
+            "subject": "Connection support",
+            "description": "My connection is unavailable.",
+            "priority": "medium",
+        },
+    )
+    assert ticket_response.status_code == 201
+
+    staff_user = register_test_customer(
+        client,
+        name="Support Agent",
+        email="agent.ticket-list@example.test",
+    )
+    set_customer_role(client, staff_user["id"], CustomerRole.AGENT)
+    authenticate_as(client, staff_user)
+
+    staff_ticket_list = client.get("/api/v1/tickets")
+    current_customer_tickets = client.get("/api/v1/customers/me/tickets")
+
+    assert staff_ticket_list.status_code == 200
+    assert ticket_owner["id"] in {
+        ticket["customer_id"] for ticket in staff_ticket_list.json()
+    }
+    assert current_customer_tickets.status_code == 200
+    assert current_customer_tickets.json() == []
+
+
 def test_simulated_payment_creation_and_validation(client: TestClient) -> None:
     customer = create_customer(client)
     set_customer_role(client, customer["id"], CustomerRole.ADMIN)

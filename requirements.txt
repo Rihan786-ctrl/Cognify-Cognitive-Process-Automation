@@ -26,3 +26,5 @@ groq>=1,<2
 pwdlib[argon2]>=0.2,<1
 PyJWT>=2.8,<3
 python-multipart>=0.0.9,<1
+requests>=2.32,<3
+streamlit>=1.42,<2

@@ -26,8 +26,9 @@ FastAPI application
 ## Component responsibilities
 
 - **Streamlit:** collects customer messages and displays guidance, ticket
-  status, and conversation history. It calls the backend rather than accessing
-  the database directly.
+  status, and conversation history. It handles presentation and keeps the JWT
+  in server-side Streamlit session state; it calls the backend rather than
+  accessing the database or business logic directly.
 - **FastAPI:** validates requests, exposes REST endpoints, and coordinates the
   support workflow.
 - **Workflow and services:** classify the request, retrieve knowledge, check
@@ -115,8 +116,11 @@ Versioned routes are under `/api/v1`:
   `POST /payments` (staff-only simulated local payment), and
   `GET /payments/{payment_id}` (read-only sample payment records)
 - Authenticated customers can create tickets and access their own tickets.
-  Ticket listing across customers and ticket updates are staff-only.
-- `POST /conversations`, `GET /conversations/{conversation_id}`,
+  `GET /customers/me/tickets` always derives its owner from the token, including
+  for staff sessions; the cross-customer `GET /tickets` listing and ticket
+  updates are staff-only.
+- `POST /conversations`, customer-scoped and paginated
+  `GET /conversations`, `GET /conversations/{conversation_id}`,
   `POST /conversations/{conversation_id}/messages`, and
   `DELETE /conversations/{conversation_id}` are authenticated and enforce
   conversation ownership; only administrators may delete another customer's
@@ -191,6 +195,36 @@ source as `local_sample_data`; it does not contact a payment provider.
 `POST /payments` adds a simulated record only; it never charges a payment
 method. Payment and ticket database operations are kept in service modules so
 future workflows can reuse them without calling HTTP routes.
+
+## Streamlit customer interface
+
+The presentation-only frontend lives in `frontend/` and uses the FastAPI
+authentication, chat, ticket, and conversation endpoints. Configure
+`COGNIFY_API_URL` in the root `.env` file if the API is not at
+`http://127.0.0.1:8000/api/v1`; the value must include the `/api/v1` prefix.
+Install dependencies with `pip install -r requirements.txt`, then start the
+backend and frontend in separate terminals:
+
+```powershell
+python -m alembic upgrade head
+uvicorn app.main:app --reload
+streamlit run frontend/app.py
+```
+
+The browser session keeps the access token in Streamlit's server-side session
+state, not in a URL or browser local storage. Passwords are submitted directly
+to FastAPI and the forms clear after submission; the frontend does not persist
+them in its own session keys. The API client uses request timeouts and renders
+safe errors when the API is unavailable. The UI is a local-development
+prototype; use HTTPS and stronger server-side session/CSRF controls before
+public deployment. Session state survives normal Streamlit reruns, but this
+prototype does not guarantee that authentication survives a full browser
+reload; durable login sessions require a separate secure cookie/session design.
+The chat UI displays action outcomes, ticket/escalation identifiers, and
+retrieved source names only when the authenticated `/chat` response provides
+them. "Clear visible chat" resets the active view without deleting the stored
+conversation; the History page remains the source for saved conversations.
+
 The knowledge corpus is stored as UTF-8 `.txt` files in
 `data/knowledge_base/`. Results are ranked with scikit-learn's TF-IDF vectorizer
 and cosine similarity. The optional Groq-backed RAG endpoint uses those local

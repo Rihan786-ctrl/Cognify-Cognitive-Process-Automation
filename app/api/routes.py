@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import ServiceUnavailableError
 from app.database import get_db
@@ -523,6 +523,18 @@ def get_ticket(
 
 
 @router.get(
+    "/customers/me/tickets",
+    response_model=list[TicketRead],
+    tags=["tickets"],
+)
+def list_my_tickets(
+    current_customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db),
+) -> list[Ticket]:
+    return ticket_service.list_customer_tickets(db, current_customer.id)
+
+
+@router.get(
     "/customers/{customer_id}/tickets",
     response_model=list[TicketRead],
     tags=["tickets"],
@@ -640,6 +652,28 @@ def create_conversation(
     db.commit()
     db.refresh(conversation)
     return conversation
+
+
+@router.get(
+    "/conversations",
+    response_model=list[ConversationRead],
+    tags=["conversations"],
+)
+def list_conversations(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer_user),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> list[Conversation]:
+    statement = (
+        select(Conversation)
+        .options(selectinload(Conversation.messages))
+        .where(Conversation.customer_id == current_customer.id)
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return list(db.scalars(statement).all())
 
 
 @router.get(
